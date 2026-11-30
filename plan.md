@@ -1,6 +1,6 @@
 # Plan de Continuación — NutriControl API
 
-Hoja de ruta operativa para retomar las siguientes sesiones sin reprocesar análisis ni arquitectura. Parte del estado posterior a **v1.0.23** (`API_KEY` en commit `de5c6e5`, CI v1.0.22 run `45982386942` PASS) tras completar **Receta A / Variante 3A (`API_KEY`)**.
+Hoja de ruta operativa para retomar las siguientes sesiones sin reprocesar análisis ni arquitectura. Parte del estado posterior a **v1.0.24** (paginación por cursores `StartAfter` en commit `07956a7`, CI v1.0.23 run `46133299193` PASS) tras completar **Receta A (`API_KEY`)** y **Receta B (`GetPage` + `GET /pacientes/page`)**.
 
 ---
 
@@ -9,8 +9,9 @@ Hoja de ruta operativa para retomar las siguientes sesiones sin reprocesar anál
 | Prioridad | Qué hacer | Riesgo ODD / Verificador | Notas clave |
 |---|---|---|---|
 | **Completada (`de5c6e5`)** | **Autenticación HTTP en `main.go` (`API_KEY`)** | `Risk: item 2` (seguridad) — auditoría `PASS` | Cubre toda la API clínica (`/pacientes*`), exime `OPTIONS`, `GET /health` y `GET /`. *(Si en el futuro hay roles/multi-usuario, evaluar Variante 3B JWT abajo).* |
-| **Día siguiente (1.º)** | **Paginación con cursores `StartAfter` en Firestore** (`pkg/firestore/` + `handlers/`) | `Risk: item 3` (ampliación de puerto y contrato HTTP) → verificador read-only | Mayor impacto: exige extender `PacienteRepository`, `MockPacienteRepository` y `fakeFirestoreServer.RunQuery` (`pkg/firestore/repo_test.go`). |
-| **Opcional / higiene** | **Concurrencia en `MockPacienteRepository`** (`sync.RWMutex` en `pkg/firestore/mock.go`) y/o **`IPExtractor` + tope `RPS`** | `Risk: item 4` / `item 2` → verificador read-only | Cierra la deuda técnica #3 de `docs/arquitectura-y-defensa.md` y endurece detección de IP real si corre sin proxy confiable. |
+| **Completada (`07956a7`)** | **Paginación con cursores `StartAfter` en Firestore** (`GetPage` + `GET /pacientes/page`) | `Risk: item 3` (puerto y contrato) — auditoría `PASS` | `OrderBy(__name__)` sin índices compuestos, lotes `limit+1` filtrando soft delete, `fakeFirestoreServer.RunQuery` extendido y tope `maxPageLimit = 100`. |
+| **Día siguiente (1.º)** | **Concurrencia en `MockPacienteRepository`** (`sync.RWMutex` en `pkg/firestore/mock.go`) | `Risk: item 4` (concurrencia) → verificador read-only | Cierra la deuda técnica #3 de `docs/arquitectura-y-defensa.md` protegiendo `store` y `controles` bajo uso concurrente (`go test -race`). |
+| **Día siguiente (2.º)** | **Hardening fino de red/auth** (`e.IPExtractor` configurable + tope `RPS` + digest SHA-256 o `JWT`) | `Risk: item 2` → verificador read-only | `IPExtractor` directo vs proxy confiable (`c.RealIP()`), tope en `resolveRateLimit` contra `int` overflow, o evolución a `JWT` si entran roles/múltiples clientes. |
 
 Cadena activa de middlewares en `newEchoWithConfig` (`main.go`):
 
@@ -27,31 +28,10 @@ RequestID → Logger → Recover → CORS (opcional) → RateLimit (opcional) �
 
 ---
 
-## 3. Receta B — Paginación con cursores `StartAfter` en Firestore
+## 3. Receta B — Paginación con cursores `StartAfter` en Firestore (`✅ implementada en 07956a7`)
 
-### Decisión previa de contrato HTTP
-
-- Mantener `GetAll(ctx, limit, offset)` intacto para no romper `ReportePacientes`, `StatsPacientes`, `SearchPacientes`, `CountPacientes`, `ExportPacientesCSV` ni `GetPacientesPorEdad`.
-- Añadir soporte de cursor de forma **aditiva** para evitar breaking changes:
-  - **En repositorio (`pkg/firestore/paciente_repo.go`):** `GetPage(ctx context.Context, limit int, cursor string) ([]models.Paciente, string, error)`.
-  - **En HTTP (`handlers/paciente.go`):** elegir al arrancar la sesión entre:
-    - **Opción HTTP 1 (compatible 100%):** `GET /pacientes?cursor=<id>&limit=<n>` devolviendo el array `[Paciente]` y exponiendo el siguiente cursor en cabecera `X-Next-Cursor` (o solo cuando se pasa `cursor`).
-    - **Opción HTTP 2 (endpoint dedicado):** `GET /pacientes/page?cursor=<id>&limit=<n>` devolviendo `{"items": [...], "next_cursor": "..."}`. *(Evita cambiar el esquema JSON de `GET /pacientes`.)*
-
-### Invariantes de implementación en Firestore y Mock
-
-1. **Orden e índice sin índices compuestos:**
-   - Usar `r.col.OrderBy(firestore.DocumentID, firestore.Asc)` en `PacienteFirestoreRepo`. Esto usa el índice automático de `__name__` en Firestore sin requerir despliegue previo de índices compuestos.
-2. **Soft delete retrocompatible:**
-   - No filtrar `where("deleted_at", "==", nil)` en Firestore porque los documentos creados antes de v1.0.13 no tienen el campo `DeletedAt` y Firestore los excluiría de la consulta.
-   - Leer por páginas internas acotadas (ej. `StartAfter` desde el último documento leído cuando `cursor != ""`), filtrar `p.DeletedAt != nil` en Go hasta reunir `limit + 1` activos, devolver hasta `limit` elementos y usar el `ID` del último elemento devuelto como `nextCursor` solo si hubo un `(limit + 1)`-ésimo activo (evita falsos positivos cuando quedan 0 activos después).
-3. **Paridad con `MockPacienteRepository` (`pkg/firestore/mock.go`):**
-   - Ordenar activos por `p.ID` ascendente (`sort.Slice`), ubicar el primer ID `>` `cursor` (o devolver error/vacío definido si el cursor no existe — definir simetría con Firestore), aplicar `limit` y retornar `nextCursor`.
-4. **Extensión de `fakeFirestoreServer.RunQuery` (`pkg/firestore/repo_test.go`):**
-   - Implementar soporte para `StructuredQuery.OrderBy` (`__name__`), `StructuredQuery.StartAt` (`Before == false` equivalente a `StartAfter`) y `StructuredQuery.Limit` en el servidor gRPC in-process.
-5. **Tests (`pkg/firestore/mock_test.go`, `pkg/firestore/repo_test.go`, `handlers/paciente_test.go`):**
-   - Primera página con `next_cursor`, segunda página sin duplicar el cursor, última página con `next_cursor == ""`, saltos sobre pacientes soft-deleted en medio de la página, y `limit` por defecto/inválido.
-6. **Commit sugerido:** `feat: paginación con cursor StartAfter en Firestore y API`.
+- **Implementado (`v1.0.24`, `07956a7`):** método aditivo `GetPage(ctx, limit, cursor)` en `PacienteRepository` (`defaultPageLimit = 10`), lotes `limit+1` sobre `OrderBy(DocumentID, Asc).StartAfter(scanCursor)` filtrando `DeletedAt != nil` sin índices compuestos, IDs semilla `"paciente-001"`/`"paciente-002"` en el mock, extensión de `fakeFirestoreServer.RunQuery` (`OrderBy`, `StartAt` `ReferenceValue`, `Limit`) y endpoint dedicado `GET /pacientes/page?cursor=&limit=` (`maxPageLimit = 100`, validación `cursor` sin `/`).
+- **Pendiente opcional futuro:** cubrir explícitamente la rama `500` de `GetPacientesPage` con mock de error y llevar paginación por cursores también a `SearchPacientes` solo si el volumen superase las consultas clínicas en memoria.
 
 ---
 
@@ -63,8 +43,8 @@ Siguiendo `docs/organizacion-documentacion.md`, **primero commitear las unidades
   - `go mod tidy` (si cambió `go.mod`), `go vet ./...`, `go build ./...`, `go test -cover -count=1 ./...`.
   - Si el cambio toca seguridad (`item 2`), contratos públicos (`item 3`), concurrencia (`item 4`) o entrega/deps (`item 5`): ejecutar subagente auditor read-only (`research`) y aislar su commit.
   - Recordar que `go test -race` no corre en Windows local sin `gcc`; validar en CI (`ubuntu-latest`) tras el push.
-- [ ] **`docs/CHANGELOG.md`:** nueva sección de versión (`v1.0.22+`) con features, hashes exactos, cobertura/tests y bloque **"Dificultades encontradas y por qué se construyó así"**.
-- [ ] **`PROJECT_INDEX.md`:** actualizar árbol (si aplica), §3.1/§3.2/§4.1 según corresponda, tabla §5.4 de variables de entorno, tabla §6 de estado, agregar subsección `§6.xx` de feature, desplazar/renumerar `### Dificultades acumuladas y decisiones de diseño` (actualmente `§6.26`) y añadir los nuevos aprendizajes.
+- [ ] **`docs/CHANGELOG.md`:** nueva sección de versión (`v1.0.25+`) con features, hashes exactos, cobertura/tests y bloque **"Dificultades encontradas y por qué se construyó así"**.
+- [ ] **`PROJECT_INDEX.md`:** actualizar árbol (si aplica), §3.1/§3.2/§4.1 según corresponda, tabla §5.4 de variables de entorno, tabla §6 de estado, agregar subsección `§6.xx` de feature, desplazar/renumerar `### Dificultades acumuladas y decisiones de diseño` (actualmente `§6.27`) y añadir los nuevos aprendizajes.
 - [ ] **`AGENTS.md`:** resumen operativo corto en `Current Architecture` (sin duplicar el detalle del changelog).
 - [ ] **`docs/arquitectura-y-defensa.md`:** actualizar conteo total de tests, sección 4 (evolución), sección 5 (Q&A afectada) y **limpiar §6 Deuda técnica** retirando lo resuelto.
 - [ ] **`odd/task/estado-actual-proyecto.md`:** añadir filas `Txx` con hashes en `## Tasks` y entradas `Lxx` en `## Log`.

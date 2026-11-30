@@ -1,5 +1,31 @@
 # CHANGELOG.md
 
+## Versión 1.0.24 - 2026-11-30
+
+### Paginación nativa con cursores `StartAfter` (`GetPage` y `GET /pacientes/page`) y verificación CI `v1.0.23`
+
+- **Puerto y adaptadores (`pkg/firestore/paciente_repo.go`, `repo.go`, `mock.go`)**:
+  - Agregado método aditivo `GetPage(ctx context.Context, limit int, cursor string) ([]models.Paciente, string, error)` y constante `defaultPageLimit = 10` en `PacienteRepository`, conservando `GetAll` intacto para los endpoints agregados (`reporte`, `stats`, `search`, `count`, `export`, `edad`).
+  - `PacienteFirestoreRepo.GetPage`: lee lotes acotados de `limit+1` documentos ordenados por `firestore.DocumentID` ascendente (`__name__`) con `StartAfter(scanCursor)`, filtrando `p.DeletedAt != nil` en Go y avanzando `scanCursor` por cada documento leído hasta reunir `limit+1` activos; emite `nextCursor` únicamente si existe un `(limit+1)`-ésimo paciente activo.
+  - `MockPacienteRepository`: asignados `ID: "paciente-001"` y `"paciente-002"` al seed de `NewMockPacienteRepository()` (`nextID: 100`); `GetPage` filtra activos, ordena por `ID` ascendente, omite `p.ID <= cursor` y devuelve copia defensiva (`[]` no `nil`).
+- **Endpoint HTTP dedicado (`handlers/paciente.go`)**:
+  - Nuevo struct `RespuestaPaginadaPacientes` (`items`, `next_cursor`) y handler `GetPacientesPage` (`GET /pacientes/page?cursor=&limit=`), registrado en `SetupRoutes` antes de `/pacientes/:id` (cubierto automáticamente por `API_KEY`).
+  - Recorta `cursor` con `strings.TrimSpace` y rechaza `strings.Contains(cursor, "/")` con `400 Bad Request`; reutiliza `paginacionDesdeQuery` (default `10`) y acota con `maxPageLimit = 100`.
+- **Tests y verificación CI (`pkg/firestore/repo_test.go`, `mock_test.go`, `handlers/paciente_test.go`)**:
+  - `fakeFirestoreServer.RunQuery` ampliado para soportar `StructuredQuery.OrderBy` (`__name__`), `StartAt` (`ReferenceValue`, `Before: false`) y `Limit`.
+  - Nuevos tests: `TestMockGetPage`, `TestFirestoreRepoGetPage`, `TestGetPacientesPageOK` y `TestGetPacientesPageLimitesYCursorInvalido` (`132` tests top-level en verde: `nutricontrol` `70.2%`, `handlers` `88.3%`, `models` `[no statements]`, `pkg/firestore` `86.5%`; `go vet ./...` y `go build ./...` OK; auditoría independiente read-only `PASS`).
+  - Confirmada vía `gh run list` la corrida en verde de CI `v1.0.23` (`56b4de2`, run `46133299193`, `25s` en `ubuntu-latest` con `-race -cover`).
+- Commit: `07956a7` (`feat: agregar paginación con cursores StartAfter (GetPage y GET /pacientes/page)`).
+
+**Dificultades encontradas y por qué se construyó así:**
+
+1. **Endpoint dedicado `GET /pacientes/page` (`{"items": [...], "next_cursor": "..."}`) frente a modificar `GET /pacientes`.** Cambiar la forma JSON de `GET /pacientes` rompería consumidores que esperan `[Paciente]`, y devolver el cursor solo en una cabecera `X-Next-Cursor` exigiría ampliar `CORS ExposeHeaders` y acoplar la lectura a headers HTTP. Un endpoint dedicado mantiene 100% intacto `GET /pacientes` y ofrece un contrato autocontenido.
+2. **Lotes `limit+1` sobre `OrderBy(DocumentID)` en Firestore sin `where(deleted_at == nil)` ni índices compuestos.** Filtrar `DeletedAt == nil` directamente en Firestore excluiría registros creados antes de v1.0.13 sin ese campo, y un único `.Limit(limit+1)` devolvería páginas incompletas o un `next_cursor` falso si la cola contuviera pacientes con soft delete. Actualizar `scanCursor = doc.Ref.ID` en cada documento y acumular hasta `limit+1` activos garantiza páginas completas, ausencia de falsos cursores al final y cero índices compuestos adicionales (`__name__` automático).
+3. **Serialización real `ReferenceValue` de `.StartAfter(string)` en `cloud.google.com/go/firestore@v1.28.0`.** Al revisar `fieldValuesToCursorValues` en el SDK se verificó que `OrderBy(DocumentID, Asc).StartAfter(docID)` codifica `StartAt.Values[0]` como `ReferenceValue` (`q.path + "/" + docID`, `Before: false`) y no como `StringValue`. Implementar `OrderBy`, `StartAt` y `Limit` en `fakeFirestoreServer.RunQuery` permitió validar `GetPage` contra el `*firestore.Client` real in-process.
+4. **Seed del mock sin IDs (`""`) y orden lexicográfico estable.** Los pacientes semilla `Juan Perez` y `Maria Gomez` en `NewMockPacienteRepository()` tenían `ID: ""`, lo cual rompía el cursor inicial en `GetPage(..., 1, "")`, y usar `"paciente-1"`/`"paciente-2"` habría ordenado `"paciente-101"` antes que `"paciente-2"`. Asignar `"paciente-001"` y `"paciente-002"` (`nextID: 100`) conserva el orden natural hasta `"paciente-999"` sin afectar tests previos *(superando `"paciente-999"`, `"paciente-1000"` ordenará antes que `"paciente-101"` como string estándar)*.
+5. **Validación preventiva de `/` en `cursor` HTTP y tope `maxPageLimit = 100`.** Como el SDK concatena `q.path + "/" + docID`, un `cursor` con `/` produciría una referencia de ruta inválida en Firestore real; rechazar `/` en `GetPacientesPage` (`400 Bad Request`) y acotar `limit <= 100` protege el servidor ante peticiones abusivas *(la validación de `/` reside en la capa HTTP; llamadas Go directas a `GetPage` asumen IDs válidos y no se agregó mock de error para la rama `500`)*.
+
+---
 ## Versión 1.0.23 - 2026-11-28
 
 ### Autenticación HTTP opcional por `API_KEY` (`KeyAuthWithConfig`) y verificación CI `v1.0.22`

@@ -75,6 +75,7 @@ Lee env vars: `PORT` (default `:8080`), `BODY_LIMIT` (default `"1M"`), `CORS_ALL
 |--------|------|---------|-------------|-------|
 | GET | `/health` | HealthCheck | — (inspección de adaptador) | 200 OK `{"status": "ok", "storage": "mock"\|"firestore"}` |
 | GET | `/pacientes` | GetPacientes | GetAll(ctx, limit, offset) | 200 OK `[Paciente]` |
+| GET | `/pacientes/page` | GetPacientesPage | GetPage(ctx, limit, cursor) | 200 OK `{"items": [Paciente], "next_cursor": "..."}` (`default 10`, `max 100`) / 400 |
 | POST | `/pacientes` | CreatePaciente | Create | 201 Created `Paciente` (el mock asigna `ID` si viene vacío) |
 | POST | `/pacientes/batch` | CreatePacientesBatch | Create (múltiple) | 201 Created `[Paciente]` con IDs asignados / 400 Bad Request si vacío o algún elemento inválido |
 | GET | `/pacientes/{id}` | GetPacienteByID | GetByID | 200 OK `Paciente` / 404 |
@@ -116,6 +117,7 @@ var ErrControlNoEncontrado = errors.New("control clínico no encontrado")
 type PacienteRepository interface {
     Create(ctx context.Context, p models.Paciente) (*models.Paciente, error)
     GetAll(ctx context.Context, limit, offset int) ([]models.Paciente, error)
+    GetPage(ctx context.Context, limit int, cursor string) ([]models.Paciente, string, error)
     GetByID(ctx context.Context, id string) (*models.Paciente, error)
     Update(ctx context.Context, id string, p models.Paciente) (*models.Paciente, error)
     Delete(ctx context.Context, id string) error
@@ -131,8 +133,8 @@ type PacienteRepository interface {
 
 ### 4.2 Adaptadores
 
-- **Firestore real** (`pkg/firestore/repo.go`): `PacienteFirestoreRepo` (filtra `DeletedAt == nil` antes de paginar, usa `Set` para `Delete`/`Restore`, subcolección `pacientes/{id}/controles`, soporta `FIRESTORE_EMULATOR_HOST` e inyección vía `NewPacienteFirestoreRepoWithClient`). Tests gRPC in-process en `pkg/firestore/repo_test.go`.
-- **Mock** (`pkg/firestore/mock.go`): `MockPacienteRepository`. Store en `[]models.Paciente` y `controles map[string][]models.ControlClinico` (no persiste entre arranques).
+- **Firestore real** (`pkg/firestore/repo.go`): `PacienteFirestoreRepo` (`GetAll` filtra `DeletedAt == nil` antes de paginar; `GetPage` ordena por `DocumentID` ascendente en lotes `limit+1` con `StartAfter` sin índices compuestos; usa `Set` para `Delete`/`Restore`, subcolección `pacientes/{id}/controles`, soporta `FIRESTORE_EMULATOR_HOST` e inyección vía `NewPacienteFirestoreRepoWithClient`). Tests gRPC in-process en `pkg/firestore/repo_test.go`.
+- **Mock** (`pkg/firestore/mock.go`): `MockPacienteRepository`. Store en `[]models.Paciente` (seed `"paciente-001"` y `"paciente-002"`, `nextID: 100`) y `controles map[string][]models.ControlClinico` (no persiste entre arranques).
 
 ### 4.3 Modelo de dominio — `models/paciente.go`
 
@@ -204,9 +206,9 @@ go vet ./...                     # Verificación estándar
 
 | Área | Estado |
 |------|--------|
-| Código fuente | Servidor HTTP endurecido (`main.go`: `PORT`, `BODY_LIMIT`, `CORS_ALLOWED_ORIGINS`, `RATE_LIMIT_RPS`/`RATE_LIMIT_BURST`, `API_KEY`, `strictJSONSerializer`, `RequestID`/`Logger`/`Recover`/`CORS`/`RateLimiter`/`KeyAuth`/`BodyLimit`, timeouts, `graceful shutdown`), CRUD completo de pacientes (`GET/POST/PUT/PATCH/DELETE` soft delete, `restore`, `inactivos`, `PatchPaciente` con validación estricta de tipos) y controles clínicos (`GET/POST /pacientes/:id/controles`, `GET /pacientes/:id/controles/ultimo`, `GET/PUT/PATCH/DELETE /pacientes/:id/controles/:controlId`, `resumen` con `?desde=&hasta=`, `export`), `GET /health`, IMC, reporte analítico, alta masiva, búsqueda con filtros/orden/paginación, `stats`, `count`, exportación CSV con `altura`, filtro por edad y validaciones clínicas. |
-| Tests | `go test -cover -count=1 ./...` verde (128 tests top-level: `nutricontrol` 70.2%, `handlers` 88.3%, `models` [no statements], `pkg/firestore` 85.0%). |
-| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` en `actions/checkout@v7` + `actions/setup-go@v7` (Node.js 24) con `go test -race -cover -count=1 ./...` en verde (runs `45597881616`, `45799288074` y `45982386942` en `1m17s` sin avisos Node 20). |
+| Código fuente | Servidor HTTP endurecido (`main.go`: `PORT`, `BODY_LIMIT`, `CORS_ALLOWED_ORIGINS`, `RATE_LIMIT_RPS`/`RATE_LIMIT_BURST`, `API_KEY`, `strictJSONSerializer`, `RequestID`/`Logger`/`Recover`/`CORS`/`RateLimiter`/`KeyAuth`/`BodyLimit`, timeouts, `graceful shutdown`), CRUD completo de pacientes (`GET/POST/PUT/PATCH/DELETE` soft delete, `restore`, `inactivos`, `PatchPaciente` con validación estricta de tipos), paginación por cursor `StartAfter` (`GetPage` y `GET /pacientes/page`) y controles clínicos (`GET/POST /pacientes/:id/controles`, `GET /pacientes/:id/controles/ultimo`, `GET/PUT/PATCH/DELETE /pacientes/:id/controles/:controlId`, `resumen` con `?desde=&hasta=`, `export`), `GET /health`, IMC, reporte analítico, alta masiva, búsqueda con filtros/orden/paginación, `stats`, `count`, exportación CSV con `altura`, filtro por edad y validaciones clínicas. |
+| Tests | `go test -cover -count=1 ./...` verde (132 tests top-level: `nutricontrol` 70.2%, `handlers` 88.3%, `models` [no statements], `pkg/firestore` 86.5%). |
+| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` en `actions/checkout@v7` + `actions/setup-go@v7` (Node.js 24) con `go test -race -cover -count=1 ./...` en verde (runs `45597881616`, `45799288074`, `45982386942` y `46133299193` en `25s` sin avisos Node 20). |
 | Docs | `PROJECT_INDEX.md` consolidado. `odd/task/estado-actual-proyecto.md` vigente. |
 | Seguimiento ODD | `odd/task/estado-actual-proyecto.md` vigente. `feature-c4-search.md` y `feature-b-paginacion-firestore.md` archivados en `odd/tasks/archive/`. |
 | Ignorados | `*.exe`, `*.dll`, `.atl/` vía `.gitignore` (commit `3f78f12`). |
@@ -438,7 +440,20 @@ go vet ./...                     # Verificación estándar
   - Tests: `TestLoadServerConfig`, `TestResolveAPIKey` y `TestNewEchoAPIKeyAuth` (`128` tests top-level en verde: `nutricontrol` `70.2%`, `handlers` `88.3%`, `models` `[no statements]`, `pkg/firestore` `85.0%`; auditoría read-only `PASS`; CI `v1.0.22` run `45982386942` PASS en `1m17s`).
   - Commit: `de5c6e5 feat: agregar autenticación opcional por API key en main.go`.
 
-### 6.26 Dificultades acumuladas y decisiones de diseño
+### 6.26 Feature: Paginación nativa con cursores `StartAfter` (`GetPage` y `GET /pacientes/page`) y verificación CI `v1.0.23` (v1.0.24)
+
+- **Puerto y adaptadores (`pkg/firestore/paciente_repo.go`, `repo.go`, `mock.go`)**:
+  - Agregado `GetPage(ctx, limit, cursor) ([]models.Paciente, string, error)` y `defaultPageLimit = 10` en `PacienteRepository` sin modificar `GetAll`.
+  - `PacienteFirestoreRepo.GetPage`: consulta lotes acotados de `limit+1` sobre `OrderBy(firestore.DocumentID, firestore.Asc)` + `StartAfter(scanCursor)`, filtrando `DeletedAt != nil` en Go y avanzando `scanCursor` por cada documento leído hasta reunir `limit+1` activos (evitando índices compuestos y falsos cursores en colas eliminadas).
+  - `MockPacienteRepository`: seed actualizado con `ID: "paciente-001"` y `"paciente-002"` (`nextID: 100`); `GetPage` ordena activos por `ID` ascendente, aplica `p.ID > cursor` y retorna copia defensiva (`[]` no `nil`).
+- **Endpoint HTTP (`handlers/paciente.go`)**:
+  - `GetPacientesPage` (`GET /pacientes/page?cursor=&limit=`, registrado antes de `/pacientes/:id` y cubierto por `API_KEY`) devuelve `RespuestaPaginadaPacientes` (`{"items": [...], "next_cursor": "..."}`), rechaza `/` en `cursor` (`400 Bad Request`), aplica default `10` y tope `maxPageLimit = 100`.
+- **Tests y verificación CI (`pkg/firestore/mock_test.go`, `repo_test.go`, `handlers/paciente_test.go`)**:
+  - `fakeFirestoreServer.RunQuery` ampliado con `OrderBy(__name__)`, `StartAt` (`ReferenceValue`, `Before: false`) y `Limit`.
+  - Nuevos tests: `TestMockGetPage`, `TestFirestoreRepoGetPage`, `TestGetPacientesPageOK` y `TestGetPacientesPageLimitesYCursorInvalido` (`132` tests top-level en verde: `nutricontrol` `70.2%`, `handlers` `88.3%`, `models` `[no statements]`, `pkg/firestore` `86.5%`; auditoría read-only `PASS`; CI `v1.0.23` run `46133299193` PASS en `25s`).
+  - Commit: `07956a7 feat: agregar paginación con cursores StartAfter (GetPage y GET /pacientes/page)`.
+
+### 6.27 Dificultades acumuladas y decisiones de diseño
 
 1. **`c.Response().Body.Bytes()` no compila en Echo v4**: Echo v4 eliminó `.Body` de `*echo.Response`. En los tests se lee el cuerpo mediante `c.Response().Writer.(*httptest.ResponseRecorder).Body.Bytes()` (commit `b3754f1`).
 2. **Parámetros de ruta (`c.Param`) vacíos al invocar handlers directo en tests**: Echo v4 guarda `pnames` y `pvalues` en campos no exportados del contexto. Se creó el helper `setParam(c, key, value)` con `reflect` + `unsafe.Pointer` para inyectar parámetros en tests unitarios sin pasar por el router.
@@ -485,6 +500,10 @@ go vet ./...                     # Verificación estándar
 43. **`ErrorHandler` `401` frente al `400 Bad Request` por defecto de Echo `KeyAuthWithConfig`**: sin `ErrorHandler`, la falta de cabecera (`ErrKeyAuthMissing`) devuelve `400` y una clave errónea `401`; retornar `echo.NewHTTPError(http.StatusUnauthorized, map[string]string{"error": "No autorizado"})` unifica todo fallo en `401` JSON uniforme, conserva cabeceras CORS y responde `NoContent(401)` en `HEAD`.
 44. **`createExtractors` en `KeyLookup` y `"X-API-Key"` en `CORSConfig.AllowHeaders`**: `"header:Authorization,header:X-API-Key"` con `AuthScheme: "Bearer"` recorta `"Bearer "` de forma case-insensitive únicamente en `Authorization` (rechazando `"Bearer "` vacío) y preserva íntegro `X-API-Key`; incluir `"X-API-Key"` en `CORSConfig.AllowHeaders` evita bloqueos en preflight `OPTIONS`.
 45. **Protección total de `/pacientes*`, orden `RateLimit` → `KeyAuth` → `BodyLimit` y supuestos operacionales**: eximir en `Skipper` solo `OPTIONS`, `GET /health` y `GET /` resguarda datos clínicos sensibles (protegiendo también `/health/`, mayúsculas y `POST /health` tras `Router.Find`), frena fuerza bruta con `429` antes de validar claves y rechaza `401` antes de leer el cuerpo en `BodyLimit`; requiere TLS externo (Cloud Run), clave de alta entropía (>= 32 bytes) y tiene en cuenta que `ConstantTimeCompare` corta antes si difiere la longitud.
+46. **Endpoint dedicado `GET /pacientes/page` frente a alterar `GET /pacientes`**: exponer `{"items": [...], "next_cursor": "..."}` en una ruta dedicada conserva 100% compatible `GET /pacientes` (`[Paciente]`) sin exigir cabeceras custom ni `ExposeHeaders` en CORS para clientes SPA.
+47. **Lotes `limit+1` sobre `OrderBy(DocumentID)` en Firestore sin `where(deleted_at == nil)` ni índices compuestos**: evita excluir documentos históricos previos a v1.0.13 sin campo `DeletedAt` y evita páginas truncadas o falsos `next_cursor` cuando quedan registros soft-deleted al final, avanzando `scanCursor = doc.Ref.ID` en cada iteración sobre `__name__` ascendente.
+48. **Serialización `ReferenceValue` de `StartAfter(string)` en `firestore@v1.28.0` y `fakeFirestoreServer.RunQuery`**: `OrderBy(DocumentID, Asc).StartAfter(docID)` codifica `StartAt.Values[0]` como `ReferenceValue` (`q.path + "/" + docID`, `Before: false`); implementar `OrderBy`, `StartAt` y `Limit` en `RunQuery` permitió cubrir `GetPage` de punta a punta in-process.
+49. **IDs semilla ordenables en el mock, validación `/` y `maxPageLimit = 100`**: asignar `"paciente-001"` y `"paciente-002"` (`nextID: 100`) resuelve cursores iniciales sin alterar el orden lexicográfico natural hasta `"paciente-999"`, y rechazar `/` en `?cursor=` (`400`) protege la construcción de rutas Firestore ante llamadas HTTP.
 
 ## 7. Convenciones de entrega
 
