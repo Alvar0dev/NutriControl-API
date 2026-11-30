@@ -22,8 +22,8 @@ type MockPacienteRepository struct {
 func NewMockPacienteRepository() *MockPacienteRepository {
 	return &MockPacienteRepository{
 		store: []models.Paciente{
-			{Nombre: "Juan Perez", Edad: 30, Peso: 75.5, PorcentajeGrasa: 18.5, Notas: "Primera consulta"},
-			{Nombre: "Maria Gomez", Edad: 25, Peso: 62.0, PorcentajeGrasa: 22.0, Notas: "Seguimiento mensual"},
+			{ID: "paciente-001", Nombre: "Juan Perez", Edad: 30, Peso: 75.5, PorcentajeGrasa: 18.5, Notas: "Primera consulta"},
+			{ID: "paciente-002", Nombre: "Maria Gomez", Edad: 25, Peso: 62.0, PorcentajeGrasa: 22.0, Notas: "Seguimiento mensual"},
 		},
 		nextID:    100,
 		controles: make(map[string][]models.ControlClinico),
@@ -59,6 +59,42 @@ func (m *MockPacienteRepository) GetAll(ctx context.Context, limit, offset int) 
 	result := make([]models.Paciente, end-offset)
 	copy(result, activos[offset:end])
 	return result, nil
+}
+
+// GetPage recupera pacientes activos ordenados lexicográficamente por ID aplicando paginación por cursor.
+func (m *MockPacienteRepository) GetPage(ctx context.Context, limit int, cursor string) ([]models.Paciente, string, error) {
+	if limit <= 0 {
+		limit = defaultPageLimit
+	}
+	activos := make([]models.Paciente, 0, len(m.store))
+	for _, p := range m.store {
+		if p.DeletedAt == nil {
+			activos = append(activos, p)
+		}
+	}
+	sort.Slice(activos, func(i, j int) bool {
+		return activos[i].ID < activos[j].ID
+	})
+
+	filtrados := make([]models.Paciente, 0, limit+1)
+	for _, p := range activos {
+		if cursor != "" && p.ID <= cursor {
+			continue
+		}
+		filtrados = append(filtrados, p)
+		if len(filtrados) > limit {
+			break
+		}
+	}
+
+	if len(filtrados) > limit {
+		page := make([]models.Paciente, limit)
+		copy(page, filtrados[:limit])
+		return page, page[len(page)-1].ID, nil
+	}
+	page := make([]models.Paciente, len(filtrados))
+	copy(page, filtrados)
+	return page, "", nil
 }
 
 // GetByID recupera un paciente activo por ID desde el mock.

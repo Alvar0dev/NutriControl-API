@@ -277,3 +277,63 @@ func TestMockGetControlByID(t *testing.T) {
 	_, err = repo.GetControlByID(ctx, p1.ID, c1.ID)
 	assert.Error(t, err)
 }
+
+func TestMockGetPage(t *testing.T) {
+	ctx := context.Background()
+
+	// Repositorio vacío
+	repoVacio := &MockPacienteRepository{}
+	items, nextCursor, err := repoVacio.GetPage(ctx, 5, "")
+	require.NoError(t, err)
+	assert.Empty(t, items)
+	assert.Equal(t, "", nextCursor)
+
+	// Crear 4 pacientes sobre struct vacío (IDs ordenados: paciente-1..paciente-4)
+	var creados []*models.Paciente
+	for i := 1; i <= 4; i++ {
+		p, createErr := repoVacio.Create(ctx, models.Paciente{
+			Nombre: fmt.Sprintf("Paciente %d", i),
+			Edad:   20 + i,
+			Peso:   65.0,
+		})
+		require.NoError(t, createErr)
+		creados = append(creados, p)
+	}
+
+	// Dar de baja lógica al 2.º (paciente-2) y al 4.º (paciente-4) para probar saltos en medio y en la cola
+	require.NoError(t, repoVacio.Delete(ctx, creados[1].ID))
+	require.NoError(t, repoVacio.Delete(ctx, creados[3].ID))
+
+	// Activos esperados por ID: [paciente-1, paciente-3]
+	page1, cursor1, err := repoVacio.GetPage(ctx, 1, "")
+	require.NoError(t, err)
+	require.Len(t, page1, 1)
+	assert.Equal(t, creados[0].ID, page1[0].ID)
+	assert.Equal(t, creados[0].ID, cursor1)
+
+	// Siguiente página (limit=2) debe devolver [paciente-3] y nextCursor vacío pese a paciente-4 eliminado
+	page2, cursor2, err := repoVacio.GetPage(ctx, 2, cursor1)
+	require.NoError(t, err)
+	require.Len(t, page2, 1)
+	assert.Equal(t, creados[2].ID, page2[0].ID)
+	assert.Equal(t, "", cursor2)
+
+	// Cursor posterior al último ID devuelve vacío
+	page3, cursor3, err := repoVacio.GetPage(ctx, 5, "zzz-inexistente")
+	require.NoError(t, err)
+	assert.Empty(t, page3)
+	assert.Equal(t, "", cursor3)
+
+	// limit <= 0 aplica tamaño por defecto y NewMockPacienteRepository asigna IDs ordenables en el seed
+	repoSeed := NewMockPacienteRepository()
+	_, err = repoSeed.Create(ctx, models.Paciente{Nombre: "Nuevo Seed", Edad: 33, Peso: 72})
+	require.NoError(t, err)
+	seedItems, seedCursor, err := repoSeed.GetPage(ctx, 0, "")
+	require.NoError(t, err)
+	require.Len(t, seedItems, 3)
+	assert.Equal(t, "", seedCursor)
+	assert.NotEmpty(t, seedItems[0].ID)
+	assert.NotEmpty(t, seedItems[1].ID)
+	assert.Equal(t, "Juan Perez", seedItems[0].Nombre)
+	assert.Equal(t, "Maria Gomez", seedItems[1].Nombre)
+}

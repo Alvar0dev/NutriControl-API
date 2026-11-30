@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -134,7 +135,7 @@ func (s *fakeFirestoreServer) RunQuery(req *firestorepb.RunQueryRequest, stream 
 	}
 	prefix := req.GetParent() + "/" + colID + "/"
 
-	sent := 0
+	var matched []string
 	for _, name := range s.order {
 		if !strings.HasPrefix(name, prefix) {
 			continue
@@ -143,6 +144,52 @@ func (s *fakeFirestoreServer) RunQuery(req *firestorepb.RunQueryRequest, stream 
 		if strings.Contains(rest, "/") {
 			continue
 		}
+		matched = append(matched, name)
+	}
+
+	if sq != nil && len(sq.GetOrderBy()) > 0 {
+		ord := sq.GetOrderBy()[0]
+		if ord.GetField().GetFieldPath() == "__name__" {
+			desc := ord.GetDirection() == firestorepb.StructuredQuery_DESCENDING
+			sort.Slice(matched, func(i, j int) bool {
+				if desc {
+					return matched[i] > matched[j]
+				}
+				return matched[i] < matched[j]
+			})
+		}
+	}
+
+	if sq != nil && sq.GetStartAt() != nil && len(sq.GetStartAt().GetValues()) > 0 {
+		startRef := sq.GetStartAt().GetValues()[0].GetReferenceValue()
+		if startRef != "" {
+			before := sq.GetStartAt().GetBefore()
+			desc := len(sq.GetOrderBy()) > 0 && sq.GetOrderBy()[0].GetDirection() == firestorepb.StructuredQuery_DESCENDING
+			filtered := matched[:0]
+			for _, name := range matched {
+				if desc {
+					if (before && name <= startRef) || (!before && name < startRef) {
+						filtered = append(filtered, name)
+					}
+				} else {
+					if (before && name >= startRef) || (!before && name > startRef) {
+						filtered = append(filtered, name)
+					}
+				}
+			}
+			matched = filtered
+		}
+	}
+
+	if sq != nil && sq.GetLimit() != nil {
+		lim := int(sq.GetLimit().GetValue())
+		if lim >= 0 && lim < len(matched) {
+			matched = matched[:lim]
+		}
+	}
+
+	sent := 0
+	for _, name := range matched {
 		doc := s.docs[name]
 		if err := stream.Send(&firestorepb.RunQueryResponse{
 			Document: proto.Clone(doc).(*firestorepb.Document),
@@ -449,4 +496,69 @@ func TestFirestoreRepoGetControlByID(t *testing.T) {
 	require.NoError(t, repo.Delete(ctx, p1.ID))
 	_, err = repo.GetControlByID(ctx, p1.ID, c1.ID)
 	assert.Error(t, err)
+}
+
+func TestFirestoreRepoGetPage(t *testing.T) {
+	repo := newTestFirestoreRepo(t)
+	ctx := context.Background()
+
+	// Repositorio vacío
+	vacio, nextVacio, err := repo.GetPage(ctx, 5, "")
+	require.NoError(t, err)
+	assert.Empty(t, vacio)
+	assert.Equal(t, "", nextVacio)
+
+	// Crear 5 pacientes; ordenarlos por ID (DocumentID ascendente)
+	var ids []string
+	byID := make(map[string]models.Paciente)
+	for i := 0; i < 5; i++ {
+		creado, createErr := repo.Create(ctx, models.Paciente{
+			Nombre: "Cursor " + string(rune('A'+i)),
+			Edad:   25 + i,
+			Peso:   70.0,
+		})
+		require.NoError(t, createErr)
+		ids = append(ids, creado.ID)
+		byID[creado.ID] = *creado
+	}
+	sort.Strings(ids)
+
+	// Eliminar el 2.º (en medio de la página 1) y el 5.º (en la cola final)
+	// Activos ordenados por DocumentID: [ids[0], ids[2], ids[3]]
+	require.NoError(t, repo.Delete(ctx, ids[1]))
+	require.NoError(t, repo.Delete(ctx, ids[4]))
+
+	// Página 1 (limit=2): debe saltar ids[1] (borrado) y devolver [ids[0], ids[2]] con cursor=ids[2]
+	page1, cursor1, err := repo.GetPage(ctx, 2, "")
+	require.NoError(t, err)
+	require.Len(t, page1, 2)
+	assert.Equal(t, ids[0], page1[0].ID)
+	assert.Equal(t, byID[ids[0]].Nombre, page1[0].Nombre)
+	assert.Equal(t, ids[2], page1[1].ID)
+	assert.Equal(t, ids[2], cursor1)
+
+	// Página 2 (limit=2, cursor=ids[2]): debe devolver [ids[3]] y nextCursor=="" pese a ids[4] borrado
+	page2, cursor2, err := repo.GetPage(ctx, 2, cursor1)
+	require.NoError(t, err)
+	require.Len(t, page2, 1)
+	assert.Equal(t, ids[3], page2[0].ID)
+	assert.Equal(t, "", cursor2)
+
+	// Límite exacto=1 entre activos consecutivos (restaurar ids[1] -> 4 activos: [ids[0], ids[1], ids[2], ids[3]])
+	_, err = repo.Restore(ctx, ids[1])
+	require.NoError(t, err)
+	var recorridos []string
+	cursor := ""
+	for {
+		items, next, pageErr := repo.GetPage(ctx, 1, cursor)
+		require.NoError(t, pageErr)
+		for _, it := range items {
+			recorridos = append(recorridos, it.ID)
+		}
+		if next == "" {
+			break
+		}
+		cursor = next
+	}
+	assert.Equal(t, []string{ids[0], ids[1], ids[2], ids[3]}, recorridos)
 }

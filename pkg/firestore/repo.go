@@ -95,6 +95,59 @@ func (r *PacienteFirestoreRepo) GetAll(ctx context.Context, limit, offset int) (
 	return activos[offset:end], nil
 }
 
+// GetPage recupera pacientes activos ordenados por DocumentID aplicando cursor StartAfter
+// sin requerir índices compuestos ni perder documentos históricos sin campo DeletedAt.
+func (r *PacienteFirestoreRepo) GetPage(ctx context.Context, limit int, cursor string) ([]models.Paciente, string, error) {
+	if limit <= 0 {
+		limit = defaultPageLimit
+	}
+
+	activos := make([]models.Paciente, 0, limit+1)
+	batchSize := limit + 1
+	scanCursor := cursor
+
+	for len(activos) <= limit {
+		q := r.col.OrderBy(firestore.DocumentID, firestore.Asc).Limit(batchSize)
+		if scanCursor != "" {
+			q = q.StartAfter(scanCursor)
+		}
+
+		docs, err := q.Documents(ctx).GetAll()
+		if err != nil {
+			return nil, "", err
+		}
+		if len(docs) == 0 {
+			break
+		}
+
+		for _, doc := range docs {
+			var p models.Paciente
+			if err := doc.DataTo(&p); err != nil {
+				return nil, "", err
+			}
+			p.ID = doc.Ref.ID
+			scanCursor = doc.Ref.ID
+			if p.DeletedAt != nil {
+				continue
+			}
+			activos = append(activos, p)
+			if len(activos) > limit {
+				break
+			}
+		}
+
+		if len(docs) < batchSize {
+			break
+		}
+	}
+
+	if len(activos) > limit {
+		page := activos[:limit]
+		return page, page[len(page)-1].ID, nil
+	}
+	return activos, "", nil
+}
+
 // Update modifica un paciente activo existente en Firestore.
 func (r *PacienteFirestoreRepo) Update(ctx context.Context, id string, p models.Paciente) (*models.Paciente, error) {
 	docRef := r.col.Doc(id)

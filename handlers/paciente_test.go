@@ -3617,3 +3617,140 @@ func TestPatchPacienteTiposInvalidos(t *testing.T) {
 		})
 	}
 }
+
+// TestGetPacientesPageOK verifica el recorrido completo por cursores en GET /pacientes/page.
+func TestGetPacientesPageOK(t *testing.T) {
+	e := echo.New()
+	repo := firestore.NewMockPacienteRepository()
+	SetupRoutes(e, repo)
+
+	// Seed trae 2 pacientes (paciente-001, paciente-002); agregamos 3 y damos de baja el del medio
+	p101, err := repo.Create(context.Background(), models.Paciente{Nombre: "Cursores Uno", Edad: 25, Peso: 65})
+	require.NoError(t, err)
+	p102, err := repo.Create(context.Background(), models.Paciente{Nombre: "Cursores Baja", Edad: 30, Peso: 70})
+	require.NoError(t, err)
+	p103, err := repo.Create(context.Background(), models.Paciente{Nombre: "Cursores Dos", Edad: 35, Peso: 75})
+	require.NoError(t, err)
+	require.NoError(t, repo.Delete(context.Background(), p102.ID))
+
+	var nombres []string
+	cursor := ""
+	paginas := 0
+	for {
+		target := "/pacientes/page?limit=2"
+		if cursor != "" {
+			target += "&cursor=" + cursor
+		}
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		var resp RespuestaPaginadaPacientes
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		for _, item := range resp.Items {
+			nombres = append(nombres, item.Nombre)
+		}
+		paginas++
+		if resp.NextCursor == "" {
+			assert.Contains(t, rec.Body.String(), `"next_cursor":""`)
+			break
+		}
+		cursor = resp.NextCursor
+	}
+
+	assert.Equal(t, 2, paginas)
+	assert.Equal(t, []string{"Juan Perez", "Maria Gomez", p101.Nombre, p103.Nombre}, nombres)
+}
+
+// TestGetPacientesPageLimitesYCursorInvalido verifica default/clamp de limit, rechazo de cursor con '/' y registro de ruta.
+func TestGetPacientesPageLimitesYCursorInvalido(t *testing.T) {
+	e := echo.New()
+	repo := &firestore.MockPacienteRepository{}
+	SetupRoutes(e, repo)
+
+	for i := 0; i < 12; i++ {
+		_, err := repo.Create(context.Background(), models.Paciente{
+			Nombre: fmt.Sprintf("Paciente %02d", i),
+			Edad:   25,
+			Peso:   70,
+		})
+		require.NoError(t, err)
+	}
+
+	casos := []struct {
+		name           string
+		query          string
+		expectedCount  int
+		expectedCursor bool
+	}{
+		{name: "limit por defecto devuelve 10", query: "", expectedCount: 10, expectedCursor: true},
+		{name: "limit cero usa defecto 10", query: "?limit=0", expectedCount: 10, expectedCursor: true},
+		{name: "limit negativo usa defecto 10", query: "?limit=-5", expectedCount: 10, expectedCursor: true},
+		{name: "limit no numerico usa defecto 10", query: "?limit=abc", expectedCount: 10, expectedCursor: true},
+	}
+
+	for _, tc := range casos {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/pacientes/page"+tc.query, nil)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusOK, rec.Code)
+			var resp RespuestaPaginadaPacientes
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			assert.Len(t, resp.Items, tc.expectedCount)
+			assert.Equal(t, tc.expectedCursor, resp.NextCursor != "")
+		})
+	}
+
+	t.Run("limit supera maxPageLimit se acota a 100", func(t *testing.T) {
+		eMax := echo.New()
+		repoMax := &firestore.MockPacienteRepository{}
+		SetupRoutes(eMax, repoMax)
+
+		for i := 0; i < 105; i++ {
+			_, addErr := repoMax.Create(context.Background(), models.Paciente{
+				Nombre: fmt.Sprintf("Tope %03d", i),
+				Edad:   25,
+				Peso:   70,
+			})
+			require.NoError(t, addErr)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/pacientes/page?limit=500", nil)
+		rec := httptest.NewRecorder()
+		eMax.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		var resp RespuestaPaginadaPacientes
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Len(t, resp.Items, 100)
+		assert.NotEmpty(t, resp.NextCursor)
+	})
+
+	t.Run("cursor con barra devuelve 400", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/pacientes/page?cursor=otros/doc-1", nil)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Contains(t, rec.Body.String(), "cursor")
+	})
+
+	t.Run("ruta no colisiona con /pacientes/:id cuando no hay pacientes", func(t *testing.T) {
+		eVacio := echo.New()
+		SetupRoutes(eVacio, &firestore.MockPacienteRepository{})
+
+		req := httptest.NewRequest(http.MethodGet, "/pacientes/page", nil)
+		rec := httptest.NewRecorder()
+		eVacio.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		var resp RespuestaPaginadaPacientes
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.NotNil(t, resp.Items)
+		assert.Empty(t, resp.Items)
+		assert.Equal(t, "", resp.NextCursor)
+	})
+}

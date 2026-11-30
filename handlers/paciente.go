@@ -108,6 +108,37 @@ func GetPacientes(c echo.Context, repo firestore.PacienteRepository) error {
 	return c.JSON(http.StatusOK, pacientes)
 }
 
+const maxPageLimit = 100
+
+// RespuestaPaginadaPacientes encapsula una página de pacientes activos y el cursor para la siguiente página.
+type RespuestaPaginadaPacientes struct {
+	Items      []models.Paciente `json:"items"`
+	NextCursor string            `json:"next_cursor"`
+}
+
+// GetPacientesPage obtiene pacientes activos paginados por cursor (?cursor=&limit=).
+func GetPacientesPage(c echo.Context, repo firestore.PacienteRepository) error {
+	cursor := strings.TrimSpace(c.QueryParam("cursor"))
+	if strings.Contains(cursor, "/") {
+		return c.JSON(http.StatusBadRequest, map[string]string{"error": "El parámetro 'cursor' no puede contener '/'"})
+	}
+
+	limit, _ := paginacionDesdeQuery(c)
+	if limit > maxPageLimit {
+		limit = maxPageLimit
+	}
+
+	items, nextCursor, err := repo.GetPage(c.Request().Context(), limit, cursor)
+	if err != nil {
+		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Error al obtener pacientes paginados"})
+	}
+
+	return c.JSON(http.StatusOK, RespuestaPaginadaPacientes{
+		Items:      items,
+		NextCursor: nextCursor,
+	})
+}
+
 // SearchPacientes busca pacientes por múltiples criterios con paginación.
 // Query params:
 //   - nombre: coincidencia parcial, sin distinción de mayúsculas/minúsculas
@@ -1242,6 +1273,9 @@ func SetupRoutes(e *echo.Echo, repo firestore.PacienteRepository) {
 	})
 	e.GET("/pacientes/search", func(c echo.Context) error {
 		return SearchPacientes(c, repo)
+	})
+	e.GET("/pacientes/page", func(c echo.Context) error {
+		return GetPacientesPage(c, repo)
 	})
 	e.GET("/pacientes/stats", func(c echo.Context) error {
 		return StatsPacientes(c, repo)
