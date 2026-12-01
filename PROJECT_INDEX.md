@@ -134,7 +134,7 @@ type PacienteRepository interface {
 ### 4.2 Adaptadores
 
 - **Firestore real** (`pkg/firestore/repo.go`): `PacienteFirestoreRepo` (`GetAll` filtra `DeletedAt == nil` antes de paginar; `GetPage` ordena por `DocumentID` ascendente en lotes `limit+1` con `StartAfter` sin índices compuestos; usa `Set` para `Delete`/`Restore`, subcolección `pacientes/{id}/controles`, soporta `FIRESTORE_EMULATOR_HOST` e inyección vía `NewPacienteFirestoreRepoWithClient`). Tests gRPC in-process en `pkg/firestore/repo_test.go`.
-- **Mock** (`pkg/firestore/mock.go`): `MockPacienteRepository`. Store en `[]models.Paciente` (seed `"paciente-001"` y `"paciente-002"`, `nextID: 100`) y `controles map[string][]models.ControlClinico` (no persiste entre arranques).
+- **Mock** (`pkg/firestore/mock.go`): `MockPacienteRepository`. Store en `[]models.Paciente` (seed `"paciente-001"` y `"paciente-002"`, `nextID: 100`) y `controles map[string][]models.ControlClinico`, protegido para concurrencia con `sync.RWMutex`, `getByIDLocked` y `clonarPaciente` (no persiste entre arranques).
 
 ### 4.3 Modelo de dominio — `models/paciente.go`
 
@@ -207,8 +207,8 @@ go vet ./...                     # Verificación estándar
 | Área | Estado |
 |------|--------|
 | Código fuente | Servidor HTTP endurecido (`main.go`: `PORT`, `BODY_LIMIT`, `CORS_ALLOWED_ORIGINS`, `RATE_LIMIT_RPS`/`RATE_LIMIT_BURST`, `API_KEY`, `strictJSONSerializer`, `RequestID`/`Logger`/`Recover`/`CORS`/`RateLimiter`/`KeyAuth`/`BodyLimit`, timeouts, `graceful shutdown`), CRUD completo de pacientes (`GET/POST/PUT/PATCH/DELETE` soft delete, `restore`, `inactivos`, `PatchPaciente` con validación estricta de tipos), paginación por cursor `StartAfter` (`GetPage` y `GET /pacientes/page`) y controles clínicos (`GET/POST /pacientes/:id/controles`, `GET /pacientes/:id/controles/ultimo`, `GET/PUT/PATCH/DELETE /pacientes/:id/controles/:controlId`, `resumen` con `?desde=&hasta=`, `export`), `GET /health`, IMC, reporte analítico, alta masiva, búsqueda con filtros/orden/paginación, `stats`, `count`, exportación CSV con `altura`, filtro por edad y validaciones clínicas. |
-| Tests | `go test -cover -count=1 ./...` verde (132 tests top-level: `nutricontrol` 70.2%, `handlers` 88.3%, `models` [no statements], `pkg/firestore` 86.5%). |
-| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` en `actions/checkout@v7` + `actions/setup-go@v7` (Node.js 24) con `go test -race -cover -count=1 ./...` en verde (runs `45597881616`, `45799288074`, `45982386942` y `46133299193` en `25s` sin avisos Node 20). |
+| Tests | `go test -cover -count=1 ./...` verde (133 tests top-level: `nutricontrol` 70.2%, `handlers` 88.3%, `models` [no statements], `pkg/firestore` 90.4%). |
+| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` en `actions/checkout@v7` + `actions/setup-go@v7` (Node.js 24) con `go test -race -cover -count=1 ./...` en verde (runs `45597881616`, `45799288074`, `45982386942`, `46133299193` y `46442775688` en `28s` sin avisos Node 20). |
 | Docs | `PROJECT_INDEX.md` consolidado. `odd/task/estado-actual-proyecto.md` vigente. |
 | Seguimiento ODD | `odd/task/estado-actual-proyecto.md` vigente. `feature-c4-search.md` y `feature-b-paginacion-firestore.md` archivados en `odd/tasks/archive/`. |
 | Ignorados | `*.exe`, `*.dll`, `.atl/` vía `.gitignore` (commit `3f78f12`). |
@@ -453,7 +453,16 @@ go vet ./...                     # Verificación estándar
   - Nuevos tests: `TestMockGetPage`, `TestFirestoreRepoGetPage`, `TestGetPacientesPageOK` y `TestGetPacientesPageLimitesYCursorInvalido` (`132` tests top-level en verde: `nutricontrol` `70.2%`, `handlers` `88.3%`, `models` `[no statements]`, `pkg/firestore` `86.5%`; auditoría read-only `PASS`; CI `v1.0.23` run `46133299193` PASS en `25s`).
   - Commit: `07956a7 feat: agregar paginación con cursores StartAfter (GetPage y GET /pacientes/page)`.
 
-### 6.27 Dificultades acumuladas y decisiones de diseño
+### 6.27 Feature: Concurrencia segura en `MockPacienteRepository` (`sync.RWMutex`) y verificación CI `v1.0.24` (v1.0.25)
+
+- **Adaptador mock thread-safe (`pkg/firestore/mock.go`)**:
+  - Agregado `mu sync.RWMutex` protegiendo los 13 métodos de `PacienteRepository` (`RLock`/`RUnlock` en las 6 lecturas y `Lock`/`Unlock` en las 7 escrituras), conservando compatibilidad zero-value con `&MockPacienteRepository{}`.
+  - Extraído `getByIDLocked` para los 5 métodos de controles clínicos (eliminando el riesgo de deadlock por re-entrada no permitida de `sync.RWMutex`), unificados `nextID`/`nextControlID` bajo `m.mu.Lock()`, agregado `clonarPaciente` para aislar `DeletedAt *time.Time` en `Create`/`GetInactivos` y limpiado el slot final en `DeleteControl`.
+- **Tests y verificación CI (`pkg/firestore/mock_test.go`)**:
+  - Agregado `TestMockConcurrencia` (`creacion_y_lectura_concurrente_sin_perdidas`, `controles_y_ciclo_vida_concurrentes_zero_value`, `aislamiento_copia_defensiva_deleted_at`), validado en `20/20` corridas (`0.265s`), `133` tests top-level en verde (`pkg/firestore` `90.4%`), auditoría independiente read-only `PASS` y CI `v1.0.24` run `46442775688` PASS en `28s`.
+  - Commit: `b5b6d02 feat: proteger concurrencia en MockPacienteRepository con sync.RWMutex`.
+
+### 6.28 Dificultades acumuladas y decisiones de diseño
 
 1. **`c.Response().Body.Bytes()` no compila en Echo v4**: Echo v4 eliminó `.Body` de `*echo.Response`. En los tests se lee el cuerpo mediante `c.Response().Writer.(*httptest.ResponseRecorder).Body.Bytes()` (commit `b3754f1`).
 2. **Parámetros de ruta (`c.Param`) vacíos al invocar handlers directo en tests**: Echo v4 guarda `pnames` y `pvalues` en campos no exportados del contexto. Se creó el helper `setParam(c, key, value)` con `reflect` + `unsafe.Pointer` para inyectar parámetros en tests unitarios sin pasar por el router.
@@ -504,6 +513,8 @@ go vet ./...                     # Verificación estándar
 47. **Lotes `limit+1` sobre `OrderBy(DocumentID)` en Firestore sin `where(deleted_at == nil)` ni índices compuestos**: evita excluir documentos históricos previos a v1.0.13 sin campo `DeletedAt` y evita páginas truncadas o falsos `next_cursor` cuando quedan registros soft-deleted al final, avanzando `scanCursor = doc.Ref.ID` en cada iteración sobre `__name__` ascendente.
 48. **Serialización `ReferenceValue` de `StartAfter(string)` en `firestore@v1.28.0` y `fakeFirestoreServer.RunQuery`**: `OrderBy(DocumentID, Asc).StartAfter(docID)` codifica `StartAt.Values[0]` como `ReferenceValue` (`q.path + "/" + docID`, `Before: false`); implementar `OrderBy`, `StartAt` y `Limit` en `RunQuery` permitió cubrir `GetPage` de punta a punta in-process.
 49. **IDs semilla ordenables en el mock, validación `/` y `maxPageLimit = 100`**: asignar `"paciente-001"` y `"paciente-002"` (`nextID: 100`) resuelve cursores iniciales sin alterar el orden lexicográfico natural hasta `"paciente-999"`, y rechazar `/` en `?cursor=` (`400`) protege la construcción de rutas Firestore ante llamadas HTTP.
+50. **Trampa de deadlock con `sync.RWMutex` no reentrante en `MockPacienteRepository`**: los 5 métodos de controles (`AddControl`, `GetControles`, `GetControlByID`, `UpdateControl`, `DeleteControl`) llamaban internamente a `m.GetByID`. Extraer `getByIDLocked` evita deadlocks (`Lock → RLock` o `RLock → RLock` bajo contención de escritura), y en fase RED `TestMockConcurrencia` reprodujo pérdida de 52 escrituras en `m.store` y `fatal error: concurrent map read and map write` en `UpdateControl` incluso sin `-race`.
+51. **Aislamiento defensivo de `DeletedAt *time.Time` y limpieza de backing array**: `clonarPaciente` evita que mutaciones sobre punteros recibidos en `Create` o `GetInactivos` alteren el estado interno tras liberar el lock, unificar `nextID`/`nextControlID` bajo `m.mu.Lock()` elimina sincronización mixta con `sync/atomic`, y `DeleteControl` desplaza con `copy` y limpia el slot final.
 
 ## 7. Convenciones de entrega
 

@@ -61,11 +61,13 @@
 - [done] Documentar dificultades y decisiones de diseño v1.0.23 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md y estado ODD
 - [done] Opción 1: Paginación nativa con cursores StartAfter (GetPage en PacienteRepository, PacienteFirestoreRepo, MockPacienteRepository, fakeFirestoreServer.RunQuery y GET /pacientes/page, v1.0.24) (commit 07956a7)
 - [done] Documentar dificultades y decisiones de diseño v1.0.24 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md y estado ODD
-- [pending] Opción 1: Proteger concurrencia en MockPacienteRepository (sync.RWMutex) (cierra deuda técnica #3)
-- [pending] Opción 2: Hardening de red/auth (IPExtractor + tope entero en resolveRateLimit, o hash SHA-256 previo en API_KEY)
-- [pending] Opción 3: Evolucionar Auth hacia JWT (golang-jwt/jwt/v5) si se requieren múltiples usuarios o roles
+- [done] Opción 1: Proteger concurrencia en MockPacienteRepository con sync.RWMutex, getByIDLocked, clonarPaciente y TestMockConcurrencia (v1.0.25, cierra deuda técnica #3) (commit b5b6d02)
+- [done] Documentar dificultades y decisiones de diseño v1.0.25 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md y estado ODD
+- [pending] Opción 1: Hardening fino de red y auth en main.go (TRUST_PROXY / e.IPExtractor, tope entero en resolveRateLimit y digest SHA-256 previo a ConstantTimeCompare en API_KEY, cero dependencias nuevas)
+- [pending] Opción 2: Evolucionar Auth hacia JWT (golang-jwt/jwt/v5) solo si se requieren múltiples usuarios o roles
+- [pending] Opción 3: Cobertura de rama 500 en GetPacientesPage + cabecera Retry-After / logging estructurado (slog) en rechazos 429
 
-=== Estado actual (2026-11-30) ===
+=== Estado actual (2026-12-01) ===
 
-Estado git: rama main actualizada (v1.0.24, 132 tests top-level en verde: nutricontrol 70.2%, handlers 88.3%, models y pkg/firestore 86.5%; go vet, go build y auditoría read-only PASS; CI v1.0.23 run 46133299193 PASS en 25s).
-Pendientes: ver plan.md (Opción 1: sync.RWMutex en mock; Opción 2: IPExtractor + tope RPS / SHA-256 en API_KEY; Opción 3: JWT/roles si evoluciona Auth).
+Estado git: rama main actualizada (v1.0.25, 133 tests top-level en verde: nutricontrol 70.2%, handlers 88.3%, models y pkg/firestore 90.4%; TestMockConcurrencia 20/20, go vet, go build y auditoría read-only PASS; CI v1.0.24 run 46442775688 PASS en 28s).
+Pendientes: ver plan.md (Opción 1: TRUST_PROXY/IPExtractor + tope RPS + SHA-256 en API_KEY; Opción 2: JWT/roles si evoluciona Auth; Opción 3: rama 500 en GetPacientesPage + Retry-After/slog).

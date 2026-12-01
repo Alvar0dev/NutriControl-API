@@ -62,6 +62,7 @@ S3: "Crea el archivo `odd/task/<feature>.md` para documentar la funcionalidad o 
 | T41 | S1 | inline | done | `76fdb3b` feat: agregar rate limiting opcional por IP en main.go |
 | T42 | S1 | inline | done | `de5c6e5` feat: agregar autenticación opcional por API key en main.go |
 | T43 | S1 | inline | done | `07956a7` feat: agregar paginación con cursores StartAfter (GetPage y GET /pacientes/page) |
+| T44 | S1 | inline | done | `b5b6d02` feat: proteger concurrencia en MockPacienteRepository con sync.RWMutex |
 
 ## Log
 
@@ -282,6 +283,16 @@ L45: [asistente] Verificada corrida CI `46133299193` (`v1.0.23`) en verde (`25s`
 L46: [usuario] "Guarda todo el proceso en la documentacion con todas las dificultades encontradas y el porque se ha construido asi, commitealo y pushealo. y plantea el estado y los todo para mañana continuar con el proyecto."
 L46: [asistente] Documentación consolidada con todas las dificultades y decisiones de diseño v1.0.24 (endpoint dedicado `GET /pacientes/page` vs alterar `[Paciente]`/`CORS`, lotes `limit+1` sin `where(deleted_at == nil)` ni índices compuestos, serialización `ReferenceValue` de `StartAfter(string)` en `firestore@v1.28.0` y `fakeFirestoreServer.RunQuery`, IDs semilla `paciente-001`/`paciente-002` y validación de `/` + `maxPageLimit = 100`) en `docs/CHANGELOG.md`, `PROJECT_INDEX.md` (3.2, 4.1, 4.2, 6, 6.26 y 6.27), `AGENTS.md`, `docs/arquitectura-y-defensa.md`, `plan.md`, `odd/task/estado-actual-proyecto.md` y `todo`.
 - Planteado el estado actual y los TODOs para mañana (Opción 1: `sync.RWMutex` en `MockPacienteRepository`; Opción 2: `IPExtractor` + tope `RPS` / SHA-256 en `API_KEY`; Opción 3: JWT si se suman roles/clientes).
+
+L47: [usuario] "Planifica bien como hacer los todo y como reflejarlos en la documentacion" → "hacer solo la opcion 1"
+L47: [asistente] Verificada corrida CI `46442775688` (`v1.0.24`, `4b0bf56`) en verde (`28s`) e implementada test-first la Opción 1 (`v1.0.25`, commit `b5b6d02`, `Risk: item 4`):
+- Fase RED reproducida sin `-race` en Windows: `TestMockConcurrencia` perdió 52 altas concurrentes con structs corruptos (`350` vs `402`) y produjo `fatal error: concurrent map read and map write` en `UpdateControl`.
+- `pkg/firestore/mock.go`: agregado `mu sync.RWMutex` protegiendo los 13 métodos de `PacienteRepository` (`RLock` en 6 lecturas, `Lock` en 7 escrituras), extraído `getByIDLocked` para evitar deadlocks no-reentrantes en los 5 métodos de controles, unificados `nextID`/`nextControlID` bajo `Lock`, agregado `clonarPaciente` (aislamiento defensivo de `DeletedAt *time.Time`) y limpiado el slot final en `DeleteControl`.
+- `pkg/firestore/mock_test.go`: agregado `TestMockConcurrencia` (`creacion_y_lectura_concurrente_sin_perdidas`, `controles_y_ciclo_vida_concurrentes_zero_value`, `aislamiento_copia_defensiva_deleted_at`), validado en `20/20` corridas (`0.265s`), `133` tests top-level en verde (`nutricontrol` `70.2%`, `handlers` `88.3%`, `models` `[no statements]`, `pkg/firestore` `90.4%`), `go vet ./...` (`copylocks`), `go build ./...` y auditoría independiente read-only `PASS` (`-race` queda en CI `ubuntu-latest`).
+
+L48: [usuario] "Guarda todo el proceso en la documentacion con todas las dificultades encontradas y el porque se ha construido asi, commitealo y pushealo. y plantea el estado y los todo para mañana continuar con el proyecto."
+L48: [asistente] Documentación consolidada con todas las dificultades y decisiones de diseño v1.0.25 (reproducción RED sin `-race`, no-reentrancia de `sync.RWMutex` resuelta con `getByIDLocked`, unificación bajo `Lock` y zero-value safety, aislamiento `clonarPaciente` de `DeletedAt` y limpieza de backing array en `DeleteControl`) en `docs/CHANGELOG.md`, `PROJECT_INDEX.md` (4.2, 6, 6.27 y 6.28), `AGENTS.md`, `docs/arquitectura-y-defensa.md` (deuda #3 cerrada), `plan.md`, `odd/task/estado-actual-proyecto.md` y `todo`.
+- Planteado el estado actual y los TODOs para mañana (Opción 1: hardening fino `TRUST_PROXY`/`e.IPExtractor` + tope entero en `resolveRateLimit` + `SHA-256` en `API_KEY`; Opción 2: evolución a `JWT` si se suman usuarios/roles; Opción 3: cobertura de rama `500` en `GetPacientesPage` + `Retry-After`/observabilidad en `429`).
 
 
 

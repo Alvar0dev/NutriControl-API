@@ -1,5 +1,29 @@
 # CHANGELOG.md
 
+## Versión 1.0.25 - 2026-12-01
+
+### Concurrencia segura en `MockPacienteRepository` (`sync.RWMutex`) y verificación CI `v1.0.24`
+
+- **Adaptador mock thread-safe (`pkg/firestore/mock.go`)**:
+  - Agregado `mu sync.RWMutex` a `MockPacienteRepository` (cierra la deuda técnica #3 de `docs/arquitectura-y-defensa.md`), conservando seguridad en valor cero (`&MockPacienteRepository{}`).
+  - Protegidos los **13 métodos** de `PacienteRepository`: `RLock`/`RUnlock` en las 6 lecturas (`GetAll`, `GetPage`, `GetByID`, `GetInactivos`, `GetControles`, `GetControlByID`) y `Lock`/`Unlock` en las 7 escrituras (`Create`, `Update`, `Delete`, `Restore`, `AddControl`, `UpdateControl`, `DeleteControl`).
+  - Extraído el helper interno sin lock `getByIDLocked(id string)` para los 5 métodos de controles clínicos, evitando deadlocks por re-entrada de `sync.RWMutex`.
+  - Unificados `nextID` y `nextControlID` bajo `m.mu.Lock()` (eliminando la mezcla con `sync/atomic`), agregado `clonarPaciente` para clonar defensivamente `DeletedAt *time.Time` en `Create` y `GetInactivos`, y limpiado el slot final del slice en `DeleteControl`.
+- **Tests de concurrencia y verificación CI (`pkg/firestore/mock_test.go`)**:
+  - Agregado `TestMockConcurrencia` con 3 subtests (`creacion_y_lectura_concurrente_sin_perdidas`, `controles_y_ciclo_vida_concurrentes_zero_value` y `aislamiento_copia_defensiva_deleted_at`), ejercitando concurrentemente los 13 métodos de `PacienteRepository`.
+  - Suite completa en verde (`133` tests top-level: `nutricontrol` `70.2%`, `handlers` `88.3%`, `models` `[no statements]`, `pkg/firestore` `90.4%`; `TestMockConcurrencia -count=20` PASS en `0.265s`; `go vet ./...` con `copylocks` OK; `go build ./...` OK; auditoría independiente read-only de concurrencia `PASS`).
+  - Confirmada vía `gh run list` la corrida en verde de CI `v1.0.24` (`4b0bf56`, run `46442775688`, `28s` en `ubuntu-latest` con Go `1.26.1` y `-race -cover`).
+- Commit: `b5b6d02` (`feat: proteger concurrencia en MockPacienteRepository con sync.RWMutex`).
+
+**Dificultades encontradas y por qué se construyó así:**
+
+1. **Reproducción determinista en fase RED incluso sin `-race` en Windows.** Antes de incorporar el mutex, `TestMockConcurrencia` perdió `52` altas concurrentes sobre `m.store = append(...)` generando structs en cero (`350` en lugar de `402`) y provocó un cierre fatal del runtime de Go (`fatal error: concurrent map read and map write`) en `UpdateControl` sobre `m.controles`. Esto demostró el riesgo real incluso en ejecución local sin `gcc`/CGO.
+2. **Trampa de deadlock por no-reentrancia de `sync.RWMutex` en Go.** Los 5 métodos de controles (`AddControl`, `GetControles`, `GetControlByID`, `UpdateControl` y `DeleteControl`) invocaban internamente `m.GetByID`. Si cada método tomara `Lock()` o `RLock()` y luego `GetByID` volviera a solicitar `RLock()`, se produciría deadlock inmediato (`Lock → RLock` o `RLock → RLock` con un escritor esperando). Extraer `getByIDLocked` (que asume lock retenido por el invocador) elimina toda re-entrada.
+3. **Unificación de sincronización bajo `m.mu.Lock()` y compatibilidad zero-value.** Mantener `atomic.AddInt64` junto a `m.mu.Lock()` duplicaba mecanismos sin beneficio; incrementar `m.nextID` y `m.nextControlID` dentro de la sección crítica simplifica el código y deja todos los campos mutables bajo un único invariante de lock. Al ser `sync.RWMutex` válido en su valor cero, `&MockPacienteRepository{}` sigue funcionando sin constructor.
+4. **Aislamiento de punteros y slices tras liberar el lock.** Aunque `GetAll`, `GetPage` y `GetControles` ya devolvían slices nuevos, `models.Paciente.DeletedAt` es un puntero `*time.Time`: sin clonación defensiva, mutar `*inactivos[0].DeletedAt` alteraba el estado interno del repositorio. `clonarPaciente` copia el valor del timestamp en `Create` y `GetInactivos`, y `DeleteControl` desplaza con `copy` y limpia el slot final para evitar retención en el backing array.
+5. **Limitación local de `-race` en Windows frente a CI Linux.** Al carecer de `gcc`/CGO en Windows local, el cambio se validó combinando ejecución repetida (`-count=20`), `go vet` (`copylocks`) y auditoría independiente read-only, dejando la corrida runtime con `go test -race` cubierta en `.github/workflows/ci.yml` (`ubuntu-latest`) tras el push.
+
+---
 ## Versión 1.0.24 - 2026-11-30
 
 ### Paginación nativa con cursores `StartAfter` (`GetPage` y `GET /pacientes/page`) y verificación CI `v1.0.23`
