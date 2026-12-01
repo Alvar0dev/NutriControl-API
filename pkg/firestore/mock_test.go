@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -336,4 +337,213 @@ func TestMockGetPage(t *testing.T) {
 	assert.NotEmpty(t, seedItems[1].ID)
 	assert.Equal(t, "Juan Perez", seedItems[0].Nombre)
 	assert.Equal(t, "Maria Gomez", seedItems[1].Nombre)
+}
+
+func TestMockConcurrencia(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("creacion_y_lectura_concurrente_sin_perdidas", func(t *testing.T) {
+		repo := NewMockPacienteRepository()
+		const workers = 16
+		const perWorker = 25
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers*perWorker)
+
+		// Escritores concurrentes creando pacientes
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(workerID int) {
+				defer wg.Done()
+				for i := 0; i < perWorker; i++ {
+					_, err := repo.Create(ctx, models.Paciente{
+						Nombre: fmt.Sprintf("Paciente W%d-%d", workerID, i),
+						Edad:   20 + (i % 40),
+						Peso:   65.0 + float64(i%10),
+					})
+					if err != nil {
+						errCh <- err
+					}
+				}
+			}(w)
+		}
+
+		// Lectores concurrentes ejerciendo GetAll, GetPage, GetByID y GetInactivos
+		for r := 0; r < 6; r++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 40; i++ {
+					_, _ = repo.GetAll(ctx, 10, 0)
+					_, _, _ = repo.GetPage(ctx, 15, "")
+					_, _ = repo.GetByID(ctx, "paciente-001")
+					_, _ = repo.GetInactivos(ctx)
+				}
+			}()
+		}
+
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			require.NoError(t, err)
+		}
+
+		activos, err := repo.GetAll(ctx, 0, 0)
+		require.NoError(t, err)
+		expectedTotal := 2 + workers*perWorker
+		require.Len(t, activos, expectedTotal)
+
+		ids := make(map[string]struct{}, expectedTotal)
+		for _, p := range activos {
+			ids[p.ID] = struct{}{}
+		}
+		assert.Len(t, ids, expectedTotal)
+
+		// Recorrer todas las páginas vía GetPage debe cubrir exactamente el total activo sin duplicados
+		vistos := make(map[string]struct{}, expectedTotal)
+		cursor := ""
+		for {
+			page, next, pageErr := repo.GetPage(ctx, 50, cursor)
+			require.NoError(t, pageErr)
+			for _, p := range page {
+				vistos[p.ID] = struct{}{}
+			}
+			if next == "" {
+				break
+			}
+			cursor = next
+		}
+		assert.Len(t, vistos, expectedTotal)
+	})
+
+	t.Run("controles_y_ciclo_vida_concurrentes_zero_value", func(t *testing.T) {
+		// Struct literal vacío para validar zero-value de sync.RWMutex e inicialización perezosa de controles
+		repo := &MockPacienteRepository{}
+
+		const numPacientes = 8
+		pacientes := make([]*models.Paciente, numPacientes)
+		for i := 0; i < numPacientes; i++ {
+			p, err := repo.Create(ctx, models.Paciente{
+				Nombre: fmt.Sprintf("Clinico %d", i),
+				Edad:   30 + i,
+				Peso:   70.0,
+				Altura: 1.75,
+			})
+			require.NoError(t, err)
+			pacientes[i] = p
+		}
+
+		togglePaciente, err := repo.Create(ctx, models.Paciente{
+			Nombre: "Toggle SoftDelete",
+			Edad:   35,
+			Peso:   72.0,
+		})
+		require.NoError(t, err)
+
+		const controlesPorPaciente = 15
+		var wg sync.WaitGroup
+		errCh := make(chan error, numPacientes*controlesPorPaciente*4)
+
+		// Goroutines paralelas mezclando CRUD de controles, lectura y actualización de pacientes
+		for idx, p := range pacientes {
+			wg.Add(2)
+			go func(pIdx int, pacienteID string) {
+				defer wg.Done()
+				baseTime := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+				for i := 0; i < controlesPorPaciente; i++ {
+					creado, addErr := repo.AddControl(ctx, pacienteID, models.ControlClinico{
+						Fecha:           baseTime.Add(time.Duration(i) * time.Hour),
+						Peso:            70.0 + float64(i)*0.1,
+						PorcentajeGrasa: 18.0,
+					})
+					if addErr != nil {
+						errCh <- addErr
+						continue
+					}
+					if _, getErr := repo.GetControlByID(ctx, pacienteID, creado.ID); getErr != nil {
+						errCh <- getErr
+					}
+					if _, updErr := repo.UpdateControl(ctx, pacienteID, creado.ID, models.ControlClinico{
+						Peso:            71.0 + float64(i)*0.1,
+						PorcentajeGrasa: 17.5,
+						Notas:           "Actualizado concurrente",
+					}); updErr != nil {
+						errCh <- updErr
+					}
+					if i%3 == 0 {
+						if delErr := repo.DeleteControl(ctx, pacienteID, creado.ID); delErr != nil {
+							errCh <- delErr
+						}
+					}
+				}
+				if _, updPErr := repo.Update(ctx, pacienteID, models.Paciente{
+					Nombre: fmt.Sprintf("Clinico Actualizado %d", pIdx),
+					Edad:   31 + pIdx,
+					Peso:   71.5,
+					Altura: 1.75,
+				}); updPErr != nil {
+					errCh <- updPErr
+				}
+			}(idx, p.ID)
+
+			go func(pacienteID string) {
+				defer wg.Done()
+				for i := 0; i < 20; i++ {
+					if _, getCErr := repo.GetControles(ctx, pacienteID); getCErr != nil {
+						errCh <- getCErr
+					}
+					_, _ = repo.GetByID(ctx, pacienteID)
+				}
+			}(p.ID)
+		}
+
+		// Goroutines paralelas alternando Delete / Restore / GetInactivos sobre un paciente dedicado
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 25; i++ {
+					_ = repo.Delete(ctx, togglePaciente.ID)
+					_, _ = repo.GetInactivos(ctx)
+					_, _ = repo.Restore(ctx, togglePaciente.ID)
+					_, _ = repo.GetByID(ctx, togglePaciente.ID)
+				}
+			}()
+		}
+
+		wg.Wait()
+		close(errCh)
+		for e := range errCh {
+			require.NoError(t, e)
+		}
+
+		// Cada paciente activo conservó exactamente 10 controles (15 creados - 5 borrados en i%3==0)
+		for _, p := range pacientes {
+			controles, getErr := repo.GetControles(ctx, p.ID)
+			require.NoError(t, getErr)
+			assert.Len(t, controles, 10)
+		}
+	})
+
+	t.Run("aislamiento_copia_defensiva_deleted_at", func(t *testing.T) {
+		repo := NewMockPacienteRepository()
+		p, err := repo.Create(ctx, models.Paciente{Nombre: "Inactivo Aislado", Edad: 40, Peso: 75})
+		require.NoError(t, err)
+		require.NoError(t, repo.Delete(ctx, p.ID))
+
+		inactivos1, err := repo.GetInactivos(ctx)
+		require.NoError(t, err)
+		require.Len(t, inactivos1, 1)
+		require.NotNil(t, inactivos1[0].DeletedAt)
+		original := *inactivos1[0].DeletedAt
+
+		// Mutar el puntero recibido no debe alterar el estado interno del repositorio
+		*inactivos1[0].DeletedAt = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+
+		inactivos2, err := repo.GetInactivos(ctx)
+		require.NoError(t, err)
+		require.Len(t, inactivos2, 1)
+		require.NotNil(t, inactivos2[0].DeletedAt)
+		assert.True(t, original.Equal(*inactivos2[0].DeletedAt))
+	})
 }

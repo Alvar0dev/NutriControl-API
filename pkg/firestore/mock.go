@@ -4,19 +4,39 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"nutricontrol/models"
 )
 
 // MockPacienteRepository implementa PacienteRepository sin llamar Firestore.
-// Usado en tests para verificar que handlers interactúan correctamente con el repositorio.
+// Usado en tests y desarrollo local; es seguro para acceso concurrente mediante sync.RWMutex.
 type MockPacienteRepository struct {
+	mu            sync.RWMutex
 	store         []models.Paciente
 	nextID        int64
 	controles     map[string][]models.ControlClinico
 	nextControlID int64
+}
+
+func clonarPaciente(p models.Paciente) models.Paciente {
+	if p.DeletedAt != nil {
+		ts := *p.DeletedAt
+		p.DeletedAt = &ts
+	}
+	return p
+}
+
+// getByIDLocked busca un paciente activo por ID; requiere que el invocador mantenga m.mu.RLock o m.mu.Lock.
+func (m *MockPacienteRepository) getByIDLocked(id string) (*models.Paciente, error) {
+	for _, p := range m.store {
+		if p.ID == id && p.DeletedAt == nil {
+			copia := clonarPaciente(p)
+			return &copia, nil
+		}
+	}
+	return nil, fmt.Errorf("no se encontró paciente con ID %s", id)
 }
 
 func NewMockPacienteRepository() *MockPacienteRepository {
@@ -31,14 +51,23 @@ func NewMockPacienteRepository() *MockPacienteRepository {
 }
 
 func (m *MockPacienteRepository) Create(ctx context.Context, p models.Paciente) (*models.Paciente, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	if p.ID == "" {
-		p.ID = fmt.Sprintf("paciente-%d", atomic.AddInt64(&m.nextID, 1))
+		m.nextID++
+		p.ID = fmt.Sprintf("paciente-%d", m.nextID)
 	}
-	m.store = append(m.store, p)
-	return &p, nil
+	stored := clonarPaciente(p)
+	m.store = append(m.store, stored)
+	copia := clonarPaciente(stored)
+	return &copia, nil
 }
 
 func (m *MockPacienteRepository) GetAll(ctx context.Context, limit, offset int) ([]models.Paciente, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
 	activos := make([]models.Paciente, 0, len(m.store))
 	for _, p := range m.store {
 		if p.DeletedAt == nil {
@@ -63,6 +92,9 @@ func (m *MockPacienteRepository) GetAll(ctx context.Context, limit, offset int) 
 
 // GetPage recupera pacientes activos ordenados lexicográficamente por ID aplicando paginación por cursor.
 func (m *MockPacienteRepository) GetPage(ctx context.Context, limit int, cursor string) ([]models.Paciente, string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
 	if limit <= 0 {
 		limit = defaultPageLimit
 	}
@@ -99,17 +131,17 @@ func (m *MockPacienteRepository) GetPage(ctx context.Context, limit int, cursor 
 
 // GetByID recupera un paciente activo por ID desde el mock.
 func (m *MockPacienteRepository) GetByID(ctx context.Context, id string) (*models.Paciente, error) {
-	for _, p := range m.store {
-		if p.ID == id && p.DeletedAt == nil {
-			copia := p
-			return &copia, nil
-		}
-	}
-	return nil, fmt.Errorf("no se encontró paciente con ID %s", id)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	return m.getByIDLocked(id)
 }
 
 // Update modifica un paciente activo existente por ID.
 func (m *MockPacienteRepository) Update(ctx context.Context, id string, p models.Paciente) (*models.Paciente, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	for i, existing := range m.store {
 		if existing.ID == id && existing.DeletedAt == nil {
 			m.store[i].Nombre = p.Nombre
@@ -127,6 +159,9 @@ func (m *MockPacienteRepository) Update(ctx context.Context, id string, p models
 
 // Delete realiza baja lógica (soft delete) marcando DeletedAt en el paciente.
 func (m *MockPacienteRepository) Delete(ctx context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	for i, p := range m.store {
 		if p.ID == id && p.DeletedAt == nil {
 			now := time.Now().UTC()
@@ -139,6 +174,9 @@ func (m *MockPacienteRepository) Delete(ctx context.Context, id string) error {
 
 // Restore reactiva un paciente dado de baja lógica limpiando DeletedAt.
 func (m *MockPacienteRepository) Restore(ctx context.Context, id string) (*models.Paciente, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	for i, p := range m.store {
 		if p.ID == id && p.DeletedAt != nil {
 			m.store[i].DeletedAt = nil
@@ -151,10 +189,13 @@ func (m *MockPacienteRepository) Restore(ctx context.Context, id string) (*model
 
 // GetInactivos devuelve todos los pacientes dados de baja lógica.
 func (m *MockPacienteRepository) GetInactivos(ctx context.Context) ([]models.Paciente, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
 	inactivos := make([]models.Paciente, 0)
 	for _, p := range m.store {
 		if p.DeletedAt != nil {
-			inactivos = append(inactivos, p)
+			inactivos = append(inactivos, clonarPaciente(p))
 		}
 	}
 	return inactivos, nil
@@ -162,14 +203,18 @@ func (m *MockPacienteRepository) GetInactivos(ctx context.Context) ([]models.Pac
 
 // AddControl registra un nuevo control clínico asociado a un paciente activo en el mock.
 func (m *MockPacienteRepository) AddControl(ctx context.Context, pacienteID string, control models.ControlClinico) (*models.ControlClinico, error) {
-	if _, err := m.GetByID(ctx, pacienteID); err != nil {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, err := m.getByIDLocked(pacienteID); err != nil {
 		return nil, err
 	}
 	if m.controles == nil {
 		m.controles = make(map[string][]models.ControlClinico)
 	}
 	if control.ID == "" {
-		control.ID = fmt.Sprintf("control-%d", atomic.AddInt64(&m.nextControlID, 1))
+		m.nextControlID++
+		control.ID = fmt.Sprintf("control-%d", m.nextControlID)
 	}
 	control.PacienteID = pacienteID
 	m.controles[pacienteID] = append(m.controles[pacienteID], control)
@@ -179,7 +224,10 @@ func (m *MockPacienteRepository) AddControl(ctx context.Context, pacienteID stri
 
 // GetControles devuelve los controles clínicos de un paciente activo ordenados cronológicamente (Fecha ascendente).
 func (m *MockPacienteRepository) GetControles(ctx context.Context, pacienteID string) ([]models.ControlClinico, error) {
-	if _, err := m.GetByID(ctx, pacienteID); err != nil {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if _, err := m.getByIDLocked(pacienteID); err != nil {
 		return nil, err
 	}
 	if m.controles == nil || len(m.controles[pacienteID]) == 0 {
@@ -195,7 +243,10 @@ func (m *MockPacienteRepository) GetControles(ctx context.Context, pacienteID st
 
 // GetControlByID recupera un control clínico puntual de un paciente activo en el mock.
 func (m *MockPacienteRepository) GetControlByID(ctx context.Context, pacienteID, controlID string) (*models.ControlClinico, error) {
-	if _, err := m.GetByID(ctx, pacienteID); err != nil {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if _, err := m.getByIDLocked(pacienteID); err != nil {
 		return nil, err
 	}
 	if m.controles != nil {
@@ -212,7 +263,10 @@ func (m *MockPacienteRepository) GetControlByID(ctx context.Context, pacienteID,
 // UpdateControl actualiza un control clínico existente de un paciente activo en el mock.
 // Si control.Fecha es cero, conserva la fecha original del control.
 func (m *MockPacienteRepository) UpdateControl(ctx context.Context, pacienteID, controlID string, control models.ControlClinico) (*models.ControlClinico, error) {
-	if _, err := m.GetByID(ctx, pacienteID); err != nil {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, err := m.getByIDLocked(pacienteID); err != nil {
 		return nil, err
 	}
 	if m.controles != nil {
@@ -234,14 +288,19 @@ func (m *MockPacienteRepository) UpdateControl(ctx context.Context, pacienteID, 
 
 // DeleteControl elimina un control clínico puntual de un paciente activo en el mock.
 func (m *MockPacienteRepository) DeleteControl(ctx context.Context, pacienteID, controlID string) error {
-	if _, err := m.GetByID(ctx, pacienteID); err != nil {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, err := m.getByIDLocked(pacienteID); err != nil {
 		return err
 	}
 	if m.controles != nil {
 		lista := m.controles[pacienteID]
 		for i, existing := range lista {
 			if existing.ID == controlID {
-				m.controles[pacienteID] = append(lista[:i], lista[i+1:]...)
+				copy(lista[i:], lista[i+1:])
+				lista[len(lista)-1] = models.ControlClinico{}
+				m.controles[pacienteID] = lista[:len(lista)-1]
 				return nil
 			}
 		}
