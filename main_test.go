@@ -172,6 +172,7 @@ func TestLoadServerConfig(t *testing.T) {
 	t.Setenv("RATE_LIMIT_RPS", "15")
 	t.Setenv("RATE_LIMIT_BURST", "30")
 	t.Setenv("API_KEY", "  secret-test-key  ")
+	t.Setenv("TRUST_PROXY", "true")
 
 	cfg := loadServerConfig()
 	assert.Equal(t, ":9091", cfg.Addr)
@@ -180,6 +181,31 @@ func TestLoadServerConfig(t *testing.T) {
 	assert.Equal(t, 15.0, cfg.RateLimitRPS)
 	assert.Equal(t, 30, cfg.RateLimitBurst)
 	assert.Equal(t, "secret-test-key", cfg.APIKey)
+	assert.True(t, cfg.TrustProxy)
+	assert.False(t, defaultServerConfig("").TrustProxy)
+}
+
+func TestResolveTrustProxy(t *testing.T) {
+	casos := []struct {
+		name     string
+		envVal   string
+		expected bool
+	}{
+		{name: "vacio desactiva proxy confiable", envVal: "", expected: false},
+		{name: "solo espacios desactiva proxy confiable", envVal: "   ", expected: false},
+		{name: "true habilita proxy confiable", envVal: "true", expected: true},
+		{name: "uno con espacios habilita proxy confiable", envVal: " 1 ", expected: true},
+		{name: "TRUE mayusculas habilita proxy confiable", envVal: "TRUE", expected: true},
+		{name: "false desactiva proxy confiable", envVal: "false", expected: false},
+		{name: "cero desactiva proxy confiable", envVal: "0", expected: false},
+		{name: "valor invalido recurre a false seguro", envVal: "quizas", expected: false},
+	}
+
+	for _, tc := range casos {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, resolveTrustProxy(tc.envVal))
+		})
+	}
 }
 
 func TestResolveAPIKey(t *testing.T) {
@@ -214,6 +240,12 @@ func TestResolveRateLimit(t *testing.T) {
 		{name: "negativo desactiva rate limiting", rpsEnv: "-5", burstEnv: "10", expectedRPS: 0, expectedBurst: 0},
 		{name: "texto invalido desactiva rate limiting", rpsEnv: "abc", burstEnv: "10", expectedRPS: 0, expectedBurst: 0},
 		{name: "NaN e Inf desactivan rate limiting", rpsEnv: "NaN", burstEnv: "10", expectedRPS: 0, expectedBurst: 0},
+		{name: "+Inf desactiva rate limiting", rpsEnv: "+Inf", burstEnv: "10", expectedRPS: 0, expectedBurst: 0},
+		{name: "-Inf desactiva rate limiting", rpsEnv: "-Inf", burstEnv: "10", expectedRPS: 0, expectedBurst: 0},
+		{name: "RPS astronomico sin burst se acota al tope seguro", rpsEnv: "1e308", burstEnv: "", expectedRPS: float64(maxRateLimitRPS), expectedBurst: maxRateLimitBurst},
+		{name: "RPS por encima del tope se acota al maximo permitido", rpsEnv: "250000", burstEnv: "", expectedRPS: float64(maxRateLimitRPS), expectedBurst: maxRateLimitBurst},
+		{name: "burst por encima del tope se acota al maximo permitido", rpsEnv: "50", burstEnv: "500000", expectedRPS: 50.0, expectedBurst: maxRateLimitBurst},
+		{name: "burst fuera de rango entero se acota al maximo permitido", rpsEnv: "50", burstEnv: "99999999999999999999999", expectedRPS: 50.0, expectedBurst: maxRateLimitBurst},
 		{name: "RPS entero sin burst usa ceil(RPS)", rpsEnv: "10", burstEnv: "", expectedRPS: 10.0, expectedBurst: 10},
 		{name: "RPS decimal sin burst redondea hacia arriba", rpsEnv: "1.5", burstEnv: "", expectedRPS: 1.5, expectedBurst: 2},
 		{name: "RPS menor a 1 sin burst fija burst minimo 1", rpsEnv: "0.5", burstEnv: "", expectedRPS: 0.5, expectedBurst: 1},
@@ -475,6 +507,114 @@ func TestNewEchoRateLimit(t *testing.T) {
 			e.ServeHTTP(recOpt, reqOpt)
 			assert.Equal(t, http.StatusNoContent, recOpt.Code)
 		}
+
+		// HEAD bloqueado devuelve 429 sin cuerpo
+		reqHead := httptest.NewRequest(http.MethodHead, "/pacientes", nil)
+		reqHead.RemoteAddr = ip1
+		recHead := httptest.NewRecorder()
+		e.ServeHTTP(recHead, reqHead)
+		assert.Equal(t, http.StatusTooManyRequests, recHead.Code)
+		assert.Empty(t, recHead.Body.String())
+	})
+
+	t.Run("serverConfig directo con RPS astronomico o burst fuera de tope no desbordan", func(t *testing.T) {
+		repo := firestore.NewMockPacienteRepository()
+		for _, cfg := range []serverConfig{
+			{Addr: ":8080", BodyLimit: defaultBodyLimit, RateLimitRPS: 1e308},
+			{Addr: ":8080", BodyLimit: defaultBodyLimit, RateLimitRPS: 50, RateLimitBurst: maxRateLimitBurst + 5000},
+		} {
+			e := newEchoWithConfig(repo, cfg)
+			req := httptest.NewRequest(http.MethodGet, "/pacientes", nil)
+			req.RemoteAddr = "203.0.113.99:1234"
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}
+	})
+}
+
+func TestNewEchoIPExtractor(t *testing.T) {
+	t.Run("sin TRUST_PROXY usa ExtractIPDirect e ignora X-Forwarded-For para evitar spoofing", func(t *testing.T) {
+		repo := firestore.NewMockPacienteRepository()
+		e := newEchoWithConfig(repo, serverConfig{
+			Addr:           ":8080",
+			BodyLimit:      defaultBodyLimit,
+			RateLimitRPS:   0.001,
+			RateLimitBurst: 1,
+		})
+
+		req1 := httptest.NewRequest(http.MethodGet, "/pacientes", nil)
+		req1.RemoteAddr = "198.51.100.10:1234"
+		req1.Header.Set(echo.HeaderXForwardedFor, "203.0.113.1")
+		rec1 := httptest.NewRecorder()
+		e.ServeHTTP(rec1, req1)
+		assert.Equal(t, http.StatusOK, rec1.Code)
+
+		// Cambiar X-Forwarded-For o X-Real-IP desde la misma IP directa no evade la cuota
+		req2 := httptest.NewRequest(http.MethodGet, "/pacientes", nil)
+		req2.RemoteAddr = "198.51.100.10:1234"
+		req2.Header.Set(echo.HeaderXForwardedFor, "203.0.113.2")
+		req2.Header.Set(echo.HeaderXRealIP, "203.0.113.3")
+		rec2 := httptest.NewRecorder()
+		e.ServeHTTP(rec2, req2)
+		assert.Equal(t, http.StatusTooManyRequests, rec2.Code)
+
+		// Otra IP directa conserva su cuota intacta aunque comparta XFF previo
+		reqOtro := httptest.NewRequest(http.MethodGet, "/pacientes", nil)
+		reqOtro.RemoteAddr = "198.51.100.11:1234"
+		reqOtro.Header.Set(echo.HeaderXForwardedFor, "203.0.113.1")
+		recOtro := httptest.NewRecorder()
+		e.ServeHTTP(recOtro, reqOtro)
+		assert.Equal(t, http.StatusOK, recOtro.Code)
+	})
+
+	t.Run("con TRUST_PROXY=true usa X-Forwarded-For solo si el salto directo es proxy confiable", func(t *testing.T) {
+		repo := firestore.NewMockPacienteRepository()
+		e := newEchoWithConfig(repo, serverConfig{
+			Addr:           ":8080",
+			BodyLimit:      defaultBodyLimit,
+			RateLimitRPS:   0.001,
+			RateLimitBurst: 1,
+			TrustProxy:     true,
+		})
+
+		// Proxy confiable en red privada (10.0.0.5) reenvía clientes distintos por X-Forwarded-For
+		reqC1 := httptest.NewRequest(http.MethodGet, "/pacientes", nil)
+		reqC1.RemoteAddr = "10.0.0.5:4321"
+		reqC1.Header.Set(echo.HeaderXForwardedFor, "203.0.113.50")
+		recC1 := httptest.NewRecorder()
+		e.ServeHTTP(recC1, reqC1)
+		assert.Equal(t, http.StatusOK, recC1.Code)
+
+		reqC2 := httptest.NewRequest(http.MethodGet, "/pacientes", nil)
+		reqC2.RemoteAddr = "10.0.0.5:4321"
+		reqC2.Header.Set(echo.HeaderXForwardedFor, "203.0.113.51")
+		recC2 := httptest.NewRecorder()
+		e.ServeHTTP(recC2, reqC2)
+		assert.Equal(t, http.StatusOK, recC2.Code)
+
+		// Repetir el primer cliente agota su cuota, incluso si antepone otro IP falsificado a la izquierda en XFF
+		reqC1Spoofed := httptest.NewRequest(http.MethodGet, "/pacientes", nil)
+		reqC1Spoofed.RemoteAddr = "10.0.0.5:4321"
+		reqC1Spoofed.Header.Set(echo.HeaderXForwardedFor, "198.51.100.99, 203.0.113.50")
+		recC1Spoofed := httptest.NewRecorder()
+		e.ServeHTTP(recC1Spoofed, reqC1Spoofed)
+		assert.Equal(t, http.StatusTooManyRequests, recC1Spoofed.Code)
+
+		// Cliente público directo (no proxy) intentando falsificar XFF no evade su propia IP real
+		reqDirecto1 := httptest.NewRequest(http.MethodGet, "/pacientes", nil)
+		reqDirecto1.RemoteAddr = "192.0.2.77:5555"
+		reqDirecto1.Header.Set(echo.HeaderXForwardedFor, "203.0.113.80")
+		recDirecto1 := httptest.NewRecorder()
+		e.ServeHTTP(recDirecto1, reqDirecto1)
+		assert.Equal(t, http.StatusOK, recDirecto1.Code)
+
+		reqDirecto2 := httptest.NewRequest(http.MethodGet, "/pacientes", nil)
+		reqDirecto2.RemoteAddr = "192.0.2.77:5555"
+		reqDirecto2.Header.Set(echo.HeaderXForwardedFor, "203.0.113.81")
+		recDirecto2 := httptest.NewRecorder()
+		e.ServeHTTP(recDirecto2, reqDirecto2)
+		assert.Equal(t, http.StatusTooManyRequests, recDirecto2.Code)
 	})
 }
 
@@ -605,6 +745,10 @@ func TestNewEchoAPIKeyAuth(t *testing.T) {
 			{name: "Bearer incorrecto", header: echo.HeaderAuthorization, value: "Bearer incorrecta"},
 			{name: "Bearer vacio", header: echo.HeaderAuthorization, value: "Bearer "},
 			{name: "X-API-Key incorrecta", header: "X-API-Key", value: "incorrecta"},
+			{name: "X-API-Key vacia", header: "X-API-Key", value: ""},
+			{name: "X-API-Key corta", header: "X-API-Key", value: "x"},
+			{name: "X-API-Key prefijo parcial", header: "X-API-Key", value: testAPIKey[:5]},
+			{name: "X-API-Key longitud extendida", header: "X-API-Key", value: testAPIKey + "-extra"},
 			{name: "Authorization sin prefijo Bearer", header: echo.HeaderAuthorization, value: testAPIKey},
 		}
 

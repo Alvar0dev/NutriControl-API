@@ -3,6 +3,7 @@ package main
 import (
 	stdbytes "bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -31,6 +32,8 @@ const (
 	defaultAddr         = ":8080"
 	defaultBodyLimit    = "1M"
 	defaultRateLimitTTL = 3 * time.Minute
+	maxRateLimitRPS     = 100000
+	maxRateLimitBurst   = 100000
 	readHeaderTimeout   = 5 * time.Second
 	readTimeout         = 15 * time.Second
 	writeTimeout        = 15 * time.Second
@@ -45,6 +48,7 @@ type serverConfig struct {
 	RateLimitRPS       float64
 	RateLimitBurst     int
 	APIKey             string
+	TrustProxy         bool
 }
 
 // resolveAddr normaliza el valor de la variable de entorno PORT al formato ":<puerto>".
@@ -86,7 +90,25 @@ func parseCORSOrigins(originsEnv string) []string {
 	return origins
 }
 
-// resolveRateLimit valida RATE_LIMIT_RPS y RATE_LIMIT_BURST de forma segura sin provocar panics;
+// clampRateLimit acota RPS y ráfaga al tope seguro para impedir desbordamientos al convertir float64 a int.
+func clampRateLimit(rps float64, burst int) (float64, int, bool, bool) {
+	rpsClamped := false
+	burstClamped := false
+	if rps > maxRateLimitRPS {
+		rps = maxRateLimitRPS
+		rpsClamped = true
+	}
+	if burst <= 0 {
+		burst = int(math.Max(1, math.Ceil(rps)))
+	}
+	if burst > maxRateLimitBurst {
+		burst = maxRateLimitBurst
+		burstClamped = true
+	}
+	return rps, burst, rpsClamped, burstClamped
+}
+
+// resolveRateLimit valida RATE_LIMIT_RPS y RATE_LIMIT_BURST de forma segura sin provocar panics ni overflows;
 // si RATE_LIMIT_RPS falta o es <= 0/inválido devuelve (0, 0) dejando el rate limiting desactivado.
 func resolveRateLimit(rpsEnv, burstEnv string) (float64, int) {
 	rawRPS := strings.TrimSpace(rpsEnv)
@@ -99,17 +121,30 @@ func resolveRateLimit(rpsEnv, burstEnv string) (float64, int) {
 		return 0, 0
 	}
 
-	defaultBurst := int(math.Max(1, math.Ceil(rps)))
+	clampedRPS, defaultBurst, rpsClamped, _ := clampRateLimit(rps, 0)
+	if rpsClamped {
+		log.Printf("RATE_LIMIT_RPS excede el máximo (%g), acotado a %d", rps, maxRateLimitRPS)
+	}
+
 	rawBurst := strings.TrimSpace(burstEnv)
 	if rawBurst == "" {
-		return rps, defaultBurst
+		return clampedRPS, defaultBurst
 	}
 	parsedBurst, err := strconv.Atoi(rawBurst)
+	if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(rawBurst, "-") {
+		log.Printf("RATE_LIMIT_BURST excede el máximo (%q), acotado a %d", burstEnv, maxRateLimitBurst)
+		return clampedRPS, maxRateLimitBurst
+	}
 	if err != nil || parsedBurst <= 0 {
 		log.Printf("RATE_LIMIT_BURST inválido (%q), usando ráfaga por defecto %d", burstEnv, defaultBurst)
-		return rps, defaultBurst
+		return clampedRPS, defaultBurst
 	}
-	return rps, parsedBurst
+
+	_, finalBurst, _, burstClamped := clampRateLimit(clampedRPS, parsedBurst)
+	if burstClamped {
+		log.Printf("RATE_LIMIT_BURST excede el máximo (%d), acotado a %d", parsedBurst, maxRateLimitBurst)
+	}
+	return clampedRPS, finalBurst
 }
 
 // resolveAPIKey normaliza API_KEY recortando espacios y advierte si solo contiene espacios,
@@ -120,6 +155,21 @@ func resolveAPIKey(apiKeyEnv string) string {
 		log.Printf("API_KEY solo contiene espacios, autenticación desactivada")
 	}
 	return key
+}
+
+// resolveTrustProxy interpreta TRUST_PROXY de forma segura; valores vacíos o inválidos devuelven false
+// para evitar aceptar cabeceras X-Forwarded-For sin proxy inverso de confianza delante.
+func resolveTrustProxy(trustProxyEnv string) bool {
+	raw := strings.TrimSpace(trustProxyEnv)
+	if raw == "" {
+		return false
+	}
+	parsed, err := strconv.ParseBool(raw)
+	if err != nil {
+		log.Printf("TRUST_PROXY inválido (%q), usando false por defecto", trustProxyEnv)
+		return false
+	}
+	return parsed
 }
 
 func defaultServerConfig(addr string) serverConfig {
@@ -138,6 +188,7 @@ func loadServerConfig() serverConfig {
 		RateLimitRPS:       rps,
 		RateLimitBurst:     burst,
 		APIKey:             resolveAPIKey(os.Getenv("API_KEY")),
+		TrustProxy:         resolveTrustProxy(os.Getenv("TRUST_PROXY")),
 	}
 }
 
@@ -158,11 +209,20 @@ func (strictJSONSerializer) Deserialize(c echo.Context, i any) error {
 	return json.Unmarshal(body, i)
 }
 
-// newEchoWithConfig construye Echo con middlewares operativos, protección de entrada (CORS, RateLimit, API Key opcionales, BodyLimit) y rutas.
+// newEchoWithConfig construye Echo con middlewares operativos, IPExtractor seguro, protección de entrada (CORS, RateLimit, API Key opcionales, BodyLimit) y rutas.
 func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *echo.Echo {
 	e := echo.New()
 	e.HideBanner = true
 	e.JSONSerializer = strictJSONSerializer{}
+	if cfg.TrustProxy {
+		e.IPExtractor = echo.ExtractIPFromXFFHeader(
+			echo.TrustLoopback(true),
+			echo.TrustLinkLocal(true),
+			echo.TrustPrivateNet(true),
+		)
+	} else {
+		e.IPExtractor = echo.ExtractIPDirect()
+	}
 
 	e.Use(middleware.RequestID())
 	e.Use(middleware.Logger())
@@ -176,12 +236,9 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 		}))
 	}
 	if cfg.RateLimitRPS > 0 && !math.IsNaN(cfg.RateLimitRPS) && !math.IsInf(cfg.RateLimitRPS, 0) {
-		burst := cfg.RateLimitBurst
-		if burst <= 0 {
-			burst = int(math.Max(1, math.Ceil(cfg.RateLimitRPS)))
-		}
+		rateRPS, burst, _, _ := clampRateLimit(cfg.RateLimitRPS, cfg.RateLimitBurst)
 		limiterStore := middleware.NewRateLimiterMemoryStoreWithConfig(middleware.RateLimiterMemoryStoreConfig{
-			Rate:      rate.Limit(cfg.RateLimitRPS),
+			Rate:      rate.Limit(rateRPS),
 			Burst:     burst,
 			ExpiresIn: defaultRateLimitTTL,
 		})
@@ -198,6 +255,7 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 		}))
 	}
 	if apiKey := strings.TrimSpace(cfg.APIKey); apiKey != "" {
+		expectedKeyHash := sha256.Sum256([]byte(apiKey))
 		e.Use(middleware.KeyAuthWithConfig(middleware.KeyAuthConfig{
 			Skipper: func(c echo.Context) bool {
 				if c.Request().Method == http.MethodOptions {
@@ -208,7 +266,8 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 			KeyLookup:  "header:" + echo.HeaderAuthorization + ",header:X-API-Key",
 			AuthScheme: "Bearer",
 			Validator: func(key string, c echo.Context) (bool, error) {
-				return subtle.ConstantTimeCompare([]byte(key), []byte(apiKey)) == 1, nil
+				providedKeyHash := sha256.Sum256([]byte(key))
+				return subtle.ConstantTimeCompare(providedKeyHash[:], expectedKeyHash[:]) == 1, nil
 			},
 			ErrorHandler: func(err error, c echo.Context) error {
 				return echo.NewHTTPError(http.StatusUnauthorized, map[string]string{
@@ -328,7 +387,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("Iniciando servidor en %s (body_limit=%s, cors_origins=%d, rate_limit_rps=%g, rate_limit_burst=%d, auth_enabled=%t)", cfg.Addr, cfg.BodyLimit, len(cfg.CORSAllowedOrigins), cfg.RateLimitRPS, cfg.RateLimitBurst, cfg.APIKey != "")
+	log.Printf("Iniciando servidor en %s (body_limit=%s, cors_origins=%d, rate_limit_rps=%g, rate_limit_burst=%d, auth_enabled=%t, trust_proxy=%t)", cfg.Addr, cfg.BodyLimit, len(cfg.CORSAllowedOrigins), cfg.RateLimitRPS, cfg.RateLimitBurst, cfg.APIKey != "", cfg.TrustProxy)
 	if err := runServer(ctx, srv, shutdownTimeout); err != nil {
 		log.Fatalf("Error en servidor HTTP: %v", err)
 	}
