@@ -62,7 +62,7 @@ nutricontrol/
 
 ### 3.1 Arranque — `main.go`
 
-Lee env vars: `PORT` (default `:8080`), `BODY_LIMIT` (default `"1M"`), `CORS_ALLOWED_ORIGINS` (opcional, separado por comas; desactivado por defecto), `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` (opcionales; desactivado por defecto si `RATE_LIMIT_RPS` falta o es `<= 0`), `API_KEY` (opcional; protege todas las rutas clínicas salvo `OPTIONS`, `GET /health` y `GET /`), `NUTRICONTROL_USE_MOCK=true`, `GCP_PROJECT_ID=<id>`.
+Lee env vars: `PORT` (default `:8080`), `BODY_LIMIT` (default `"1M"`), `CORS_ALLOWED_ORIGINS` (opcional, separado por comas; desactivado por defecto), `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` (opcionales; desactivado por defecto si `RATE_LIMIT_RPS` falta o es `<= 0`, acotados a `100000`), `API_KEY` (opcional; protege todas las rutas clínicas salvo `OPTIONS`, `GET /health` y `GET /` mediante comparación SHA-256), `TRUST_PROXY` (opcional `bool`, default `false`; usa `ExtractIPDirect` o `ExtractIPFromXFFHeader` tras proxies confiables), `NUTRICONTROL_USE_MOCK=true`, `GCP_PROJECT_ID=<id>`.
 
 - Si mock → `firestore.NewMockPacienteRepository()`.
 - Si real → `firestore.NewPacienteFirestoreRepo(ctx, projectID)` (falla abiertamente si no hay credenciales GCP).
@@ -195,9 +195,10 @@ go vet ./...                     # Verificación estándar
 | `PORT` | No | `8080` o `:8080` | Puerto de escucha HTTP (default `:8080`). |
 | `BODY_LIMIT` | No | `1M`, `512K`, `2M` | Límite máximo de payload JSON/HTTP (`413`, default `1M`). |
 | `CORS_ALLOWED_ORIGINS` | No | `http://localhost:3000,...` | Orígenes CORS permitidos separados por coma (desactivado si vacío). |
-| `RATE_LIMIT_RPS` | No | `15`, `2.5` | Peticiones/segundo por IP (`RateLimiterMemoryStore`, TTL `3m`; desactivado si falta o `<= 0`). |
-| `RATE_LIMIT_BURST` | No | `30` | Ráfaga máxima por IP cuando `RATE_LIMIT_RPS > 0` (default `max(1, ceil(RATE_LIMIT_RPS))`). |
-| `API_KEY` | No | `<secreto>` | Clave Bearer / `X-API-Key` que habilita autenticación HTTP en `/pacientes*` (desactivado si falta). |
+| `RATE_LIMIT_RPS` | No | `15`, `2.5` | Peticiones/segundo por IP (`RateLimiterMemoryStore`, TTL `3m`, tope `100000`; desactivado si falta o `<= 0`). |
+| `RATE_LIMIT_BURST` | No | `30` | Ráfaga máxima por IP cuando `RATE_LIMIT_RPS > 0` (default `max(1, ceil(RATE_LIMIT_RPS))`, tope `100000`). |
+| `API_KEY` | No | `<secreto>` | Clave Bearer / `X-API-Key` que habilita autenticación HTTP en `/pacientes*` (digest `SHA-256`, desactivado si falta). |
+| `TRUST_PROXY` | No | `true`, `false` | Con `false` (default) usa `ExtractIPDirect()`; con `true` acepta `X-Forwarded-For` de proxies privados/loopback (`ExtractIPFromXFFHeader`). |
 | `NUTRICONTROL_USE_MOCK` | No | `true` | Forzar mock en memoria. |
 | `GCP_PROJECT_ID` | No | `<id>` | ID proyecto GCP para Firestore real. |
 | `GOOGLE_APPLICATION_CREDENTIALS` | No | `/path/cred.json` | Credenciales de servicio GCP. |
@@ -206,9 +207,9 @@ go vet ./...                     # Verificación estándar
 
 | Área | Estado |
 |------|--------|
-| Código fuente | Servidor HTTP endurecido (`main.go`: `PORT`, `BODY_LIMIT`, `CORS_ALLOWED_ORIGINS`, `RATE_LIMIT_RPS`/`RATE_LIMIT_BURST`, `API_KEY`, `strictJSONSerializer`, `RequestID`/`Logger`/`Recover`/`CORS`/`RateLimiter`/`KeyAuth`/`BodyLimit`, timeouts, `graceful shutdown`), CRUD completo de pacientes (`GET/POST/PUT/PATCH/DELETE` soft delete, `restore`, `inactivos`, `PatchPaciente` con validación estricta de tipos), paginación por cursor `StartAfter` (`GetPage` y `GET /pacientes/page`) y controles clínicos (`GET/POST /pacientes/:id/controles`, `GET /pacientes/:id/controles/ultimo`, `GET/PUT/PATCH/DELETE /pacientes/:id/controles/:controlId`, `resumen` con `?desde=&hasta=`, `export`), `GET /health`, IMC, reporte analítico, alta masiva, búsqueda con filtros/orden/paginación, `stats`, `count`, exportación CSV con `altura`, filtro por edad y validaciones clínicas. |
-| Tests | `go test -cover -count=1 ./...` verde (133 tests top-level: `nutricontrol` 70.2%, `handlers` 88.3%, `models` [no statements], `pkg/firestore` 90.4%). |
-| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` en `actions/checkout@v7` + `actions/setup-go@v7` (Node.js 24) con `go test -race -cover -count=1 ./...` en verde (runs `45597881616`, `45799288074`, `45982386942`, `46133299193` y `46442775688` en `28s` sin avisos Node 20). |
+| Código fuente | Servidor HTTP endurecido (`main.go`: `PORT`, `BODY_LIMIT`, `CORS_ALLOWED_ORIGINS`, `RATE_LIMIT_RPS`/`RATE_LIMIT_BURST` acotados a `100000`, `API_KEY` con `SHA-256`, `TRUST_PROXY`/`e.IPExtractor`, `strictJSONSerializer`, `RequestID`/`Logger`/`Recover`/`CORS`/`RateLimiter`/`KeyAuth`/`BodyLimit`, timeouts, `graceful shutdown`), CRUD completo de pacientes (`GET/POST/PUT/PATCH/DELETE` soft delete, `restore`, `inactivos`, `PatchPaciente` con validación estricta de tipos), paginación por cursor `StartAfter` (`GetPage` y `GET /pacientes/page`) y controles clínicos (`GET/POST /pacientes/:id/controles`, `GET /pacientes/:id/controles/ultimo`, `GET/PUT/PATCH/DELETE /pacientes/:id/controles/:controlId`, `resumen` con `?desde=&hasta=`, `export`), `GET /health`, IMC, reporte analítico, alta masiva, búsqueda con filtros/orden/paginación, `stats`, `count`, exportación CSV con `altura`, filtro por edad y validaciones clínicas. |
+| Tests | `go test -cover -count=1 ./...` verde (135 tests top-level: `nutricontrol` 76.6%, `handlers` 88.3%, `models` [no statements], `pkg/firestore` 90.4%). |
+| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` en `actions/checkout@v7` + `actions/setup-go@v7` (Node.js 24) con `go test -race -cover -count=1 ./...` en verde (runs `45597881616`, `45799288074`, `45982386942`, `46133299193`, `46442775688` y `46647487239` en `32s` sin avisos Node 20). |
 | Docs | `PROJECT_INDEX.md` consolidado. `odd/task/estado-actual-proyecto.md` vigente. |
 | Seguimiento ODD | `odd/task/estado-actual-proyecto.md` vigente. `feature-c4-search.md` y `feature-b-paginacion-firestore.md` archivados en `odd/tasks/archive/`. |
 | Ignorados | `*.exe`, `*.dll`, `.atl/` vía `.gitignore` (commit `3f78f12`). |
@@ -462,7 +463,18 @@ go vet ./...                     # Verificación estándar
   - Agregado `TestMockConcurrencia` (`creacion_y_lectura_concurrente_sin_perdidas`, `controles_y_ciclo_vida_concurrentes_zero_value`, `aislamiento_copia_defensiva_deleted_at`), validado en `20/20` corridas (`0.265s`), `133` tests top-level en verde (`pkg/firestore` `90.4%`), auditoría independiente read-only `PASS` y CI `v1.0.24` run `46442775688` PASS en `28s`.
   - Commit: `b5b6d02 feat: proteger concurrencia en MockPacienteRepository con sync.RWMutex`.
 
-### 6.28 Dificultades acumuladas y decisiones de diseño
+### 6.28 Feature: Hardening HTTP (`TRUST_PROXY` / `IPExtractor`, tope `rate limit` y digest `SHA-256`) y verificación CI `v1.0.25` (v1.0.26)
+
+- **Hardening en `main.go` (cero dependencias nuevas):**
+  - `TRUST_PROXY` (`resolveTrustProxy`, default `false`): selecciona `echo.ExtractIPDirect()` cuando es `false` (previene spoofing de `X-Forwarded-For`/`X-Real-IP`) y `echo.ExtractIPFromXFFHeader(TrustLoopback, TrustLinkLocal, TrustPrivateNet)` cuando es `true` (detrás de Cloud Run/proxy privado).
+  - Tope entero seguro `maxRateLimitRPS = 100000` / `maxRateLimitBurst = 100000` mediante el helper compartido `clampRateLimit`, aplicado tanto en `resolveRateLimit` (incluyendo `strconv.ErrRange` positivo) como en `newEchoWithConfig` contra valores como `1e308`.
+  - Comparación `SHA-256` (`crypto/sha256`) de 32 bytes fijos previa a `subtle.ConstantTimeCompare` en el validador de `API_KEY`.
+- **Tests y verificación CI (`main_test.go`):**
+  - Agregados `TestResolveTrustProxy`, `TestNewEchoIPExtractor` y ampliación de `TestLoadServerConfig`, `TestResolveRateLimit`, `TestNewEchoRateLimit` (`HEAD 429` + `serverConfig` directo `1e308`/burst excedido) y `TestNewEchoAPIKeyAuth` (claves vacías, cortas, prefijo y extendidas).
+  - Suite verde (`135` tests top-level: `nutricontrol` `76.6%`, `handlers` `88.3%`, `models` `[no statements]`, `pkg/firestore` `90.4%`), auditoría independiente read-only `PASS` y CI `v1.0.25` run `46647487239` PASS en `32s` con `-race`.
+  - Commit: `71ad56f fix: endurecer IPExtractor, tope de rate limit y comparación SHA-256 en API_KEY`.
+
+### 6.29 Dificultades acumuladas y decisiones de diseño
 
 1. **`c.Response().Body.Bytes()` no compila en Echo v4**: Echo v4 eliminó `.Body` de `*echo.Response`. En los tests se lee el cuerpo mediante `c.Response().Writer.(*httptest.ResponseRecorder).Body.Bytes()` (commit `b3754f1`).
 2. **Parámetros de ruta (`c.Param`) vacíos al invocar handlers directo en tests**: Echo v4 guarda `pnames` y `pvalues` en campos no exportados del contexto. Se creó el helper `setParam(c, key, value)` con `reflect` + `unsafe.Pointer` para inyectar parámetros en tests unitarios sin pasar por el router.
@@ -515,6 +527,9 @@ go vet ./...                     # Verificación estándar
 49. **IDs semilla ordenables en el mock, validación `/` y `maxPageLimit = 100`**: asignar `"paciente-001"` y `"paciente-002"` (`nextID: 100`) resuelve cursores iniciales sin alterar el orden lexicográfico natural hasta `"paciente-999"`, y rechazar `/` en `?cursor=` (`400`) protege la construcción de rutas Firestore ante llamadas HTTP.
 50. **Trampa de deadlock con `sync.RWMutex` no reentrante en `MockPacienteRepository`**: los 5 métodos de controles (`AddControl`, `GetControles`, `GetControlByID`, `UpdateControl`, `DeleteControl`) llamaban internamente a `m.GetByID`. Extraer `getByIDLocked` evita deadlocks (`Lock → RLock` o `RLock → RLock` bajo contención de escritura), y en fase RED `TestMockConcurrencia` reprodujo pérdida de 52 escrituras en `m.store` y `fatal error: concurrent map read and map write` en `UpdateControl` incluso sin `-race`.
 51. **Aislamiento defensivo de `DeletedAt *time.Time` y limpieza de backing array**: `clonarPaciente` evita que mutaciones sobre punteros recibidos en `Create` o `GetInactivos` alteren el estado interno tras liberar el lock, unificar `nextID`/`nextControlID` bajo `m.mu.Lock()` elimina sincronización mixta con `sync/atomic`, y `DeleteControl` desplaza con `copy` y limpia el slot final.
+52. **Extractor legacy de Echo v4 vs `ExtractIPDirect()` por defecto**: omitir `e.IPExtractor` activa el extractor legacy de Echo que acepta `X-Forwarded-For` y `X-Real-IP` sin proxy delante; fijar `ExtractIPDirect()` por defecto cierra el spoofing directo y `TRUST_PROXY=true` habilita `ExtractIPFromXFFHeader(TrustLoopback, TrustLinkLocal, TrustPrivateNet)` para Cloud Run/proxies privados.
+53. **Overflow silencioso de `1e308` en `int(math.Ceil(rps))`**: `strconv.ParseFloat("1e308", 64)` es finito (`err == nil`) y desbordaba `Burst` a entero negativo rechazando todo con `429`; centralizar `clampRateLimit` (`100000`) en `resolveRateLimit` y `newEchoWithConfig` (y acotar `strconv.ErrRange` positivo) elimina el desbordamiento en ambas rutas.
+54. **Comparación `SHA-256` constante en `API_KEY`**: precalcular `sha256.Sum256([]byte(apiKey))` al iniciar el middleware y comparar slices de `32` bytes en `subtle.ConstantTimeCompare` elimina cualquier filtración teórica de longitud de clave sin añadir dependencias.
 
 ## 7. Convenciones de entrega
 

@@ -1,5 +1,27 @@
 # CHANGELOG.md
 
+## Versión 1.0.26 - 2026-12-02
+
+### Hardening HTTP (`TRUST_PROXY` / `IPExtractor`, tope de rate limit y digest `SHA-256`) y verificación CI `v1.0.25`
+
+- **Hardening fino de red y autenticación en `main.go` (cero dependencias nuevas):**
+  - `TRUST_PROXY` (`resolveTrustProxy`, `TrustProxy bool` en `serverConfig`, log de arranque `trust_proxy=%t`): valores vacíos o inválidos recurren de forma segura a `false`. Cuando `TrustProxy == false` (por defecto), `e.IPExtractor` se fija en `echo.ExtractIPDirect()` para ignorar cabeceras `X-Forwarded-For` y `X-Real-IP`; con `TRUST_PROXY=true`, aplica `echo.ExtractIPFromXFFHeader(echo.TrustLoopback(true), echo.TrustLinkLocal(true), echo.TrustPrivateNet(true))` para entornos tras Cloud Run o proxies privados.
+  - **Tope entero seguro de rate limiting (`clampRateLimit`)**: definidas `maxRateLimitRPS = 100000` y `maxRateLimitBurst = 100000`, aplicadas de forma uniforme tanto en `resolveRateLimit` (incluyendo desbordamiento positivo `strconv.ErrRange` en `RATE_LIMIT_BURST`) como en `newEchoWithConfig`, evitando overflows silenciosos de `int(math.Ceil(rps))` ante valores astronómicos (`1e308`).
+  - **Comparación constante de longitud fija en `API_KEY` (`crypto/sha256`)**: `expectedKeyHash := sha256.Sum256([]byte(apiKey))` precalculado al configurar el middleware y comparado frente a `sha256.Sum256([]byte(key))` mediante `subtle.ConstantTimeCompare(providedKeyHash[:], expectedKeyHash[:]) == 1`.
+- **Tests y verificación CI (`main_test.go`, GitHub Actions):**
+  - Agregados `TestResolveTrustProxy`, `TestNewEchoIPExtractor` (spoofing con `X-Forwarded-For`/`X-Real-IP`, proxy privado confiable `10.0.0.5`, falsificación a izquierda en `XFF` e IP pública directa) y nuevos casos en `TestLoadServerConfig`, `TestResolveRateLimit` (`±Inf`, `1e308`, `burst` fuera de tope y `ErrRange`), `TestNewEchoRateLimit` (`HEAD 429` sin cuerpo y `serverConfig` directo con `1e308`/burst excedido) y `TestNewEchoAPIKeyAuth` (claves vacías, cortas, prefijo parcial y longitud extendida).
+  - Suite completa en verde (`135` tests top-level: `nutricontrol` `76.6%`, `handlers` `88.3%`, `models` `[no statements]`, `pkg/firestore` `90.4%`; `go vet ./...` y `go build ./...` OK; auditoría independiente read-only de seguridad `PASS`).
+  - Confirmada vía `gh run list` la corrida en verde de CI `v1.0.25` (`7ae1ab7`, run `46647487239`, `32s` en `ubuntu-latest` con Go `1.26.1` y `-race -cover`), validando `TestMockConcurrencia` sin data races.
+- Commit: `71ad56f` (`fix: endurecer IPExtractor, tope de rate limit y comparación SHA-256 en API_KEY`).
+
+**Dificultades encontradas y por qué se construyó así:**
+
+1. **Extractor legacy de Echo v4 frente a `ExtractIPDirect()` por defecto.** Al revisar `ip.go` en Echo `v4.16.0`, se confirmó que omitir `e.IPExtractor` activa por retrocompatibilidad el extractor legacy que confía en `X-Forwarded-For` y `X-Real-IP` aunque no exista proxy inverso delante. Fijar `ExtractIPDirect()` cuando `TRUST_PROXY` está desactivado cierra ese vector de spoofing de IP por defecto, mientras que `TRUST_PROXY=true` habilita `ExtractIPFromXFFHeader` confiando solo en saltos directos loopback, link-local o de red privada *(tradeoff operacional: detrás de Cloud Run u otro balanceador L7 es necesario definir `TRUST_PROXY=true` para aislar cuotas por cliente final).*
+2. **Overflow silencioso con `1e308` sin disparar `+Inf` ni error de `ParseFloat`.** `strconv.ParseFloat("1e308", 64)` devuelve `err == nil` y un `float64` finito, de modo que `math.IsInf` no lo filtraba; al convertir `int(math.Ceil(rps))` sin tope, el entero desbordaba a negativo (`-9223372036854775808`), provocando que `rate.Limiter` con `burst < 1` rechazara el 100% de las peticiones con `429`. Centralizar el clamping en `clampRateLimit` y reutilizarlo tanto en `resolveRateLimit` como en `newEchoWithConfig` (junto al manejo de `strconv.ErrRange` positivo en `RATE_LIMIT_BURST`) protege incluso construcciones directas de `serverConfig` manteniendo la duplicación en cero.
+3. **Eliminación de fuga teórica de longitud en `subtle.ConstantTimeCompare`.** Aunque `ConstantTimeCompare` opera en tiempo constante cuando las longitudes coinciden, corta en O(1) si la clave recibida difiere en tamaño respecto a `API_KEY`. Precalcular `sha256.Sum256([]byte(apiKey))` al arrancar y comparar ambos digests `[32]byte` garantiza slices de longitud constante (`32` bytes) en cada petición sin sumar dependencias externas.
+4. **Cobertura del fallback `X-Real-IP` bajo `TRUST_PROXY=true` verificada en librería.** `ExtractIPFromXFFHeader` procesa únicamente `X-Forwarded-For` (ignorando cabeceras aisladas `X-Real-IP` y cayendo a `directIP` si falta `XFF` o aparece una IP malformada), comportamiento verificado directamente sobre Echo `v4.16.0` (`ip.go`).
+
+---
 ## Versión 1.0.25 - 2026-12-01
 
 ### Concurrencia segura en `MockPacienteRepository` (`sync.RWMutex`) y verificación CI `v1.0.24`

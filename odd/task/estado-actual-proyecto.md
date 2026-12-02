@@ -63,6 +63,7 @@ S3: "Crea el archivo `odd/task/<feature>.md` para documentar la funcionalidad o 
 | T42 | S1 | inline | done | `de5c6e5` feat: agregar autenticación opcional por API key en main.go |
 | T43 | S1 | inline | done | `07956a7` feat: agregar paginación con cursores StartAfter (GetPage y GET /pacientes/page) |
 | T44 | S1 | inline | done | `b5b6d02` feat: proteger concurrencia en MockPacienteRepository con sync.RWMutex |
+| T45 | S1 | inline | done | `71ad56f` fix: endurecer IPExtractor, tope de rate limit y comparación SHA-256 en API_KEY |
 
 ## Log
 
@@ -293,6 +294,15 @@ L47: [asistente] Verificada corrida CI `46442775688` (`v1.0.24`, `4b0bf56`) en v
 L48: [usuario] "Guarda todo el proceso en la documentacion con todas las dificultades encontradas y el porque se ha construido asi, commitealo y pushealo. y plantea el estado y los todo para mañana continuar con el proyecto."
 L48: [asistente] Documentación consolidada con todas las dificultades y decisiones de diseño v1.0.25 (reproducción RED sin `-race`, no-reentrancia de `sync.RWMutex` resuelta con `getByIDLocked`, unificación bajo `Lock` y zero-value safety, aislamiento `clonarPaciente` de `DeletedAt` y limpieza de backing array en `DeleteControl`) en `docs/CHANGELOG.md`, `PROJECT_INDEX.md` (4.2, 6, 6.27 y 6.28), `AGENTS.md`, `docs/arquitectura-y-defensa.md` (deuda #3 cerrada), `plan.md`, `odd/task/estado-actual-proyecto.md` y `todo`.
 - Planteado el estado actual y los TODOs para mañana (Opción 1: hardening fino `TRUST_PROXY`/`e.IPExtractor` + tope entero en `resolveRateLimit` + `SHA-256` en `API_KEY`; Opción 2: evolución a `JWT` si se suman usuarios/roles; Opción 3: cobertura de rama `500` en `GetPacientesPage` + `Retry-After`/observabilidad en `429`).
+
+L49: [usuario] "Planifica bien como hacer los todo y como reflejarlos en la documentacion" → "solo opcion 1"
+L49: [asistente] Verificada corrida CI `46647487239` (`v1.0.25`, `7ae1ab7`) en verde (`32s`, confirmando `TestMockConcurrencia` con `-race`) e implementada test-first la Opción 1 (`v1.0.26`, commit `71ad56f`, `Risk: item 2`, cero deps nuevas):
+- `main.go`: agregados `TRUST_PROXY` (`resolveTrustProxy` default `false`, `echo.ExtractIPDirect()` por defecto vs `echo.ExtractIPFromXFFHeader(TrustLoopback, TrustLinkLocal, TrustPrivateNet)` cuando `true`), `maxRateLimitRPS = 100000` / `maxRateLimitBurst = 100000` mediante el helper compartido `clampRateLimit` aplicado en `resolveRateLimit` (incluyendo `ErrRange` positivo) y `newEchoWithConfig` (eliminando overflow de `1e308`), y comparación fija de `32` bytes vía `crypto/sha256` previo a `subtle.ConstantTimeCompare` en `API_KEY`.
+- `main_test.go`: agregados `TestResolveTrustProxy`, `TestNewEchoIPExtractor` y ampliación de `TestLoadServerConfig`, `TestResolveRateLimit`, `TestNewEchoRateLimit` (`HEAD 429` y `serverConfig` directo `1e308`/burst excedido) y `TestNewEchoAPIKeyAuth` (`135` tests top-level en verde: `nutricontrol` `76.6%`, `handlers` `88.3%`, `models` `[no statements]`, `pkg/firestore` `90.4%`, `go vet ./...`, `go build ./...` y auditoría independiente read-only de seguridad `PASS`).
+
+L50: [usuario] "Guarda todo el proceso en la documentacion con todas las dificultades encontradas y el porque se ha construido asi, commitealo y pushealo. y plantea el estado y los todo para mañana continuar con el proyecto."
+L50: [asistente] Documentación consolidada con todas las dificultades y decisiones de diseño v1.0.26 (extractor legacy de Echo v4 vs `ExtractIPDirect` seguro por defecto y `TRUST_PROXY=true` en Cloud Run, overflow silencioso de `1e308` evitando desbordamiento de `Burst` negativo vía `clampRateLimit`, digest `SHA-256` de 32 bytes sin filtrar longitud de clave, y comportamiento de `X-Real-IP` bajo `ExtractIPFromXFFHeader`) en `docs/CHANGELOG.md`, `PROJECT_INDEX.md` (3.1, 5.4, 6, 6.28 y 6.29), `AGENTS.md`, `docs/arquitectura-y-defensa.md` (limpiando deuda #1), `plan.md`, `odd/task/estado-actual-proyecto.md` y `todo`.
+- Planteado el estado actual y los TODOs para mañana (Opción 1: cobertura de rama `500` en `GetPacientesPage` + cabecera `Retry-After` en `429` + logging estructurado `log/slog`; Opción 2: evolución a `JWT` si se suman usuarios/roles; Opción 3: readiness `/ready` o especificación OpenAPI 3).
 
 
 
