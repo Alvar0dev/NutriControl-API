@@ -1,5 +1,28 @@
 # CHANGELOG.md
 
+## Versión 1.0.27 - 2026-12-03
+
+### Cobertura `500` en `GetPacientesPage`, cabecera `Retry-After` en `429` y logging estructurado (`log/slog`)
+
+- **Observabilidad y cumplimiento HTTP en `main.go` (cero dependencias nuevas):**
+  - **Logging estructurado JSON (`log/slog`)**: reemplazados `log` estándar y `middleware.Logger()` por `newStructuredLogger` (`slog.NewJSONHandler`) con `slog.SetDefault` al inicio de `main()` y campo opcional `Logger *slog.Logger` en `serverConfig` para tests deterministas sin estado global.
+  - **`newRequestLoggerMiddleware` y `RecoverWithConfig`**: `RequestLoggerWithConfig` (`HandleError: true`, `LogURIPath: true`, `LogRoutePath: true`) registra `http_request` omitiendo query strings (evita exponer filtros clínicos como `?nombre=...`) y cabeceras de autenticación; `RecoverWithConfig` emite `panic_recovered` conservando `500` JSON.
+  - **Eventos de seguridad y cabecera `Retry-After` (`RFC 9110`)**: `calcRetryAfterSeconds` calcula enteros `>= 1` acotados a `maxRetryAfterSeconds = 86400`; `DenyHandler` fija `Retry-After` (tanto en `GET` como en `HEAD 429`) y registra `rate_limit_exceeded`; `KeyAuth` `ErrorHandler` registra `auth_unauthorized` sin volcar credenciales.
+- **Tests y verificación CI (`handlers/paciente_test.go`, `main_test.go`, GitHub Actions):**
+  - Agregado `repoErrorGetPage` y `TestGetPacientesPageErrorRepositorio` en `handlers/paciente_test.go`, cubriendo la rama `500` JSON controlada (`"Error al obtener pacientes paginados"`) cuando falla `repo.GetPage`.
+  - Agregados `TestCalcRetryAfterSeconds` (8 subcasos incluyendo `1e-12`, `1e-309`, `0` y negativos) y `TestNewEchoStructuredLogging` (`http_request`, `auth_unauthorized` sin fuga de token ni query param, `rate_limit_exceeded` + `Retry-After`), además de `HEAD 429` y ráfaga `15` RPS (`Retry-After: 1`) en `TestNewEchoRateLimit`.
+  - Suite completa en verde (`138` tests top-level: `nutricontrol` `77.9%`, `handlers` `88.5%`, `models` `[no statements]`, `pkg/firestore` `90.4%`; `go vet ./...` y `go build ./...` OK; auditoría independiente read-only `PASS`).
+  - Confirmada vía `gh run list` la corrida en verde de CI `v1.0.26` (`44d99c0`, run `46864086014`, `26s` en `ubuntu-latest` con Go `1.26.1` y `-race -cover`).
+- Commits: `2918228` (`test: cubrir respuesta 500 de repositorio en GetPacientesPage`) y `da488dc` (`feat: agregar Retry-After en 429 y logging estructurado slog en main.go`).
+
+**Dificultades encontradas y por qué se construyó así:**
+
+1. **Clasificación errónea `401` como `ERROR` en `RequestLoggerWithConfig` (detectada en fase RED).** Al revisar `middleware/key_auth.go` y `middleware/rate_limiter.go` en Echo `v4.16.0`, se comprobó una asimetría: `RateLimiterWithConfig` invoca `c.Error(DenyHandler)` y retorna `nil` (`v.Error == nil`), mientras que `KeyAuthWithConfig` retorna el `*echo.HTTPError` de `ErrorHandler` (`v.Error != nil`). Aunque `HandleError: true` escribe el `401`, evaluar inicialmente `if v.Error != nil` elevaba cada rechazo `401` (o `404`/`413`) a nivel `ERROR`. Acotar la condición a `v.Status >= 500 || (v.Error != nil && v.Status < 400)` mantiene `5xx` en `ERROR`, unifica `401`/`429` en `WARN` y deja el resto en `INFO`.
+2. **Privacidad clínica y de secretos en los atributos `slog`.** `RequestLoggerConfig` con `LogURI: true` volcaría cadenas de consulta como `?nombre=PacienteSensible` en stdout; usar `LogURIPath: true` + `LogRoutePath: true` (y `c.Request().URL.Path` en `DenyHandler`/`ErrorHandler`, dejando `LogHeaders` en `nil` y omitiendo `err.Error()` en `auth_unauthorized`) protege tanto datos clínicos de búsqueda como tokens o `API_KEY`.
+3. **Inyección de `Logger *slog.Logger` en `serverConfig` frente a `slog.Default()` global.** Depender exclusivamente de `slog.SetDefault` habría acoplado los tests de logs a estado global compartido; permitir `cfg.Logger` con fallback a `slog.Default()` posibilita pruebas unitarias aisladas sobre `bytes.Buffer` mientras `main()` inicializa JSON en `os.Stdout` antes de resolver repositorios y variables de entorno.
+4. **Cálculo seguro de `Retry-After` entero ante tasas minúsculas.** `calcRetryAfterSeconds` aplica `math.Ceil(1.0/rps)` evitando emitir `0` o decimales no válidos en RFC 9110, y acota a `maxRetryAfterSeconds = 86400` antes de convertir a `int` para prevenir desbordamiento si `1.0/rps` produce `+Inf` con valores subnormales (`1e-309`). Además, `c.Response().Header().Set` previo a devolver `*echo.HTTPError` preserva `Retry-After` tanto en `c.JSON` (`GET 429`) como en `c.NoContent` (`HEAD 429`).
+
+---
 ## Versión 1.0.26 - 2026-12-02
 
 ### Hardening HTTP (`TRUST_PROXY` / `IPExtractor`, tope de rate limit y digest `SHA-256`) y verificación CI `v1.0.25`

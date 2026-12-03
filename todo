@@ -65,11 +65,13 @@
 - [done] Documentar dificultades y decisiones de diseño v1.0.25 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md y estado ODD
 - [done] Opción 1: Hardening fino de red y auth en main.go (TRUST_PROXY / e.IPExtractor, clampRateLimit tope 100000 en resolveRateLimit y newEchoWithConfig, y digest SHA-256 previo a ConstantTimeCompare en API_KEY, v1.0.26) (commit 71ad56f)
 - [done] Documentar dificultades y decisiones de diseño v1.0.26 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md y estado ODD
-- [pending] Opción 1: Cobertura de rama 500 en GetPacientesPage + cabecera Retry-After en 429 + logging estructurado (log/slog)
+- [done] Opción 1: Cobertura rama 500 en GetPacientesPage (`repoErrorGetPage`), cabecera Retry-After en 429 (`calcRetryAfterSeconds`) y logging estructurado `log/slog` (`RequestLoggerWithConfig`/`RecoverWithConfig`, v1.0.27) (commits 2918228 y da488dc)
+- [done] Documentar dificultades y decisiones de diseño v1.0.27 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md y estado ODD
+- [pending] Opción 1: Endpoint de readiness (/ready) para comprobar Firestore o contrato OpenAPI 3 si se suman clientes externos
 - [pending] Opción 2: Evolucionar Auth hacia JWT (golang-jwt/jwt/v5) solo si se requieren múltiples usuarios o roles
-- [pending] Opción 3: Endpoint de readiness (/ready) para comprobar Firestore o contrato OpenAPI 3 si se suman clientes externos
+- [pending] Opción 3: Cuotas distribuidas o índices compuestos en Firestore si escala el volumen multi-réplica o SearchPacientes
 
-=== Estado actual (2026-12-02) ===
+=== Estado actual (2026-12-03) ===
 
-Estado git: rama main actualizada (v1.0.26, 135 tests top-level en verde: nutricontrol 76.6%, handlers 88.3%, models y pkg/firestore 90.4%; go vet, go build y auditoría independiente read-only PASS; CI v1.0.25 run 46647487239 PASS en 32s con -race).
-Pendientes: ver plan.md (Opción 1: rama 500 GetPacientesPage + Retry-After + slog; Opción 2: JWT/roles si evoluciona Auth; Opción 3: /ready o OpenAPI 3).
+Estado git: rama main actualizada (v1.0.27, 138 tests top-level en verde: nutricontrol 77.9%, handlers 88.5%, models y pkg/firestore 90.4%; go vet, go build y auditoría independiente read-only PASS; CI v1.0.26 run 46864086014 PASS en 26s con -race).
+Pendientes: ver plan.md (Opción 1: /ready o OpenAPI 3; Opción 2: JWT/roles si evoluciona Auth; Opción 3: cuotas distribuidas o índices compuestos).

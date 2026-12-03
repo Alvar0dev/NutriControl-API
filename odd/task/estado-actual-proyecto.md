@@ -64,6 +64,8 @@ S3: "Crea el archivo `odd/task/<feature>.md` para documentar la funcionalidad o 
 | T43 | S1 | inline | done | `07956a7` feat: agregar paginación con cursores StartAfter (GetPage y GET /pacientes/page) |
 | T44 | S1 | inline | done | `b5b6d02` feat: proteger concurrencia en MockPacienteRepository con sync.RWMutex |
 | T45 | S1 | inline | done | `71ad56f` fix: endurecer IPExtractor, tope de rate limit y comparación SHA-256 en API_KEY |
+| T46 | S1 | inline | done | `2918228` test: cubrir respuesta 500 de repositorio en GetPacientesPage |
+| T47 | S1 | inline | done | `da488dc` feat: agregar Retry-After en 429 y logging estructurado slog en main.go |
 
 ## Log
 
@@ -303,6 +305,16 @@ L49: [asistente] Verificada corrida CI `46647487239` (`v1.0.25`, `7ae1ab7`) en v
 L50: [usuario] "Guarda todo el proceso en la documentacion con todas las dificultades encontradas y el porque se ha construido asi, commitealo y pushealo. y plantea el estado y los todo para mañana continuar con el proyecto."
 L50: [asistente] Documentación consolidada con todas las dificultades y decisiones de diseño v1.0.26 (extractor legacy de Echo v4 vs `ExtractIPDirect` seguro por defecto y `TRUST_PROXY=true` en Cloud Run, overflow silencioso de `1e308` evitando desbordamiento de `Burst` negativo vía `clampRateLimit`, digest `SHA-256` de 32 bytes sin filtrar longitud de clave, y comportamiento de `X-Real-IP` bajo `ExtractIPFromXFFHeader`) en `docs/CHANGELOG.md`, `PROJECT_INDEX.md` (3.1, 5.4, 6, 6.28 y 6.29), `AGENTS.md`, `docs/arquitectura-y-defensa.md` (limpiando deuda #1), `plan.md`, `odd/task/estado-actual-proyecto.md` y `todo`.
 - Planteado el estado actual y los TODOs para mañana (Opción 1: cobertura de rama `500` en `GetPacientesPage` + cabecera `Retry-After` en `429` + logging estructurado `log/slog`; Opción 2: evolución a `JWT` si se suman usuarios/roles; Opción 3: readiness `/ready` o especificación OpenAPI 3).
+
+L51: [usuario] "continua con la opcion 1"
+L51: [asistente] Verificada corrida CI `46864086014` (`v1.0.26`, `44d99c0`) en verde (`26s` con `-race`) e implementada test-first la Opción 1 (`v1.0.27`, commits `2918228` y `da488dc`, `Risk: item 2`, cero deps nuevas):
+- `handlers/paciente_test.go`: agregados `repoErrorGetPage` y `TestGetPacientesPageErrorRepositorio` cubriendo la rama `500` JSON controlada de `GetPacientesPage` (`handlers` subió a `88.5%`).
+- `main.go`: agregado `calcRetryAfterSeconds` (entero RFC 9110 `>= 1`, tope `maxRetryAfterSeconds = 86400`), cabecera `Retry-After` en `DenyHandler` (`GET 429` y `HEAD 429`), reemplazo de `log` estándar y `middleware.Logger()` por `log/slog` JSON (`newStructuredLogger`, `slog.SetDefault` al inicio de `main()`, `Logger *slog.Logger` en `serverConfig`, `newRequestLoggerMiddleware` con `LogURIPath`/`LogRoutePath` sin query strings y `RecoverWithConfig`) además de eventos `rate_limit_exceeded`, `auth_unauthorized` y `panic_recovered`.
+- `main_test.go`: agregados `TestCalcRetryAfterSeconds` y `TestNewEchoStructuredLogging` y ampliado `TestNewEchoRateLimit` (`138` tests top-level en verde: `nutricontrol` `77.9%`, `handlers` `88.5%`, `models` `[no statements]`, `pkg/firestore` `90.4%`, `go vet ./...`, `go build ./...` y auditoría independiente read-only `PASS`).
+
+L52: [usuario] "Guarda todo el proceso en la documentacion con todas las dificultades encontradas y el porque se ha construido asi, commitealo y pushealo. y plantea el estado y los todo para mañana continuar con el proyecto."
+L52: [asistente] Documentación consolidada con todas las dificultades y decisiones de diseño v1.0.27 (asimetría `KeyAuth` retornando `err` vs `RateLimiter` invocando `c.Error` que clasificaba `401` como `ERROR`, privacidad clínica/secretos con `LogURIPath` y sin tokens, inyección de `Logger` en `serverConfig`, y acotado `maxRetryAfterSeconds = 86400` para evitar `+Inf` en `1e-309`) en `docs/CHANGELOG.md`, `PROJECT_INDEX.md` (3.1, 5.4, 6, 6.29 y 6.30), `AGENTS.md`, `docs/arquitectura-y-defensa.md` (deuda #1 limpia), `plan.md`, `odd/task/estado-actual-proyecto.md` y `todo`.
+- Planteado el estado actual y los TODOs para mañana (Opción 1: readiness `/ready` contra Firestore o especificación OpenAPI 3; Opción 2: evolución a `JWT` si se suman usuarios/roles; Opción 3: cuotas distribuidas o índices compuestos en Firestore si crece la escala).
 
 
 

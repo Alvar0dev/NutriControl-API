@@ -66,7 +66,7 @@ Lee env vars: `PORT` (default `:8080`), `BODY_LIMIT` (default `"1M"`), `CORS_ALL
 
 - Si mock → `firestore.NewMockPacienteRepository()`.
 - Si real → `firestore.NewPacienteFirestoreRepo(ctx, projectID)` (falla abiertamente si no hay credenciales GCP).
-- Construye Echo vía `loadServerConfig()` + `newEchoWithConfig(repo, cfg)` (`strictJSONSerializer{}`, middlewares `RequestID` → `Logger` → `Recover` → `CORSWithConfig` opcional → `RateLimiterWithConfig` opcional → `KeyAuthWithConfig` opcional → `BodyLimit`, `handlers.SetupRoutes(e, repo)` y `GET /`).
+- Construye Echo vía `loadServerConfig()` + `newEchoWithConfig(repo, cfg)` (`strictJSONSerializer{}`, `e.IPExtractor` según `TRUST_PROXY`, middlewares `RequestID` → `RequestLoggerWithConfig` (`log/slog` JSON sin query strings) → `RecoverWithConfig` → `CORSWithConfig` opcional → `RateLimiterWithConfig` opcional con `Retry-After` → `KeyAuthWithConfig` opcional → `BodyLimit`, `handlers.SetupRoutes(e, repo)` y `GET /`).
 - Arranca `*http.Server` (`newServerWithConfig`) con timeouts explícitos (`ReadHeaderTimeout: 5s`, `ReadTimeout: 15s`, `WriteTimeout: 15s`, `IdleTimeout: 60s`) y apagado ordenado (`runServer` / `serve`) ante `SIGINT`/`SIGTERM` con timeout de `10s`.
 
 ### 3.2 Rutas (contrato API)
@@ -195,7 +195,7 @@ go vet ./...                     # Verificación estándar
 | `PORT` | No | `8080` o `:8080` | Puerto de escucha HTTP (default `:8080`). |
 | `BODY_LIMIT` | No | `1M`, `512K`, `2M` | Límite máximo de payload JSON/HTTP (`413`, default `1M`). |
 | `CORS_ALLOWED_ORIGINS` | No | `http://localhost:3000,...` | Orígenes CORS permitidos separados por coma (desactivado si vacío). |
-| `RATE_LIMIT_RPS` | No | `15`, `2.5` | Peticiones/segundo por IP (`RateLimiterMemoryStore`, TTL `3m`, tope `100000`; desactivado si falta o `<= 0`). |
+| `RATE_LIMIT_RPS` | No | `15`, `2.5` | Peticiones/segundo por IP (`RateLimiterMemoryStore`, TTL `3m`, tope `100000`, emite `Retry-After` en `429`; desactivado si falta o `<= 0`). |
 | `RATE_LIMIT_BURST` | No | `30` | Ráfaga máxima por IP cuando `RATE_LIMIT_RPS > 0` (default `max(1, ceil(RATE_LIMIT_RPS))`, tope `100000`). |
 | `API_KEY` | No | `<secreto>` | Clave Bearer / `X-API-Key` que habilita autenticación HTTP en `/pacientes*` (digest `SHA-256`, desactivado si falta). |
 | `TRUST_PROXY` | No | `true`, `false` | Con `false` (default) usa `ExtractIPDirect()`; con `true` acepta `X-Forwarded-For` de proxies privados/loopback (`ExtractIPFromXFFHeader`). |
@@ -207,9 +207,9 @@ go vet ./...                     # Verificación estándar
 
 | Área | Estado |
 |------|--------|
-| Código fuente | Servidor HTTP endurecido (`main.go`: `PORT`, `BODY_LIMIT`, `CORS_ALLOWED_ORIGINS`, `RATE_LIMIT_RPS`/`RATE_LIMIT_BURST` acotados a `100000`, `API_KEY` con `SHA-256`, `TRUST_PROXY`/`e.IPExtractor`, `strictJSONSerializer`, `RequestID`/`Logger`/`Recover`/`CORS`/`RateLimiter`/`KeyAuth`/`BodyLimit`, timeouts, `graceful shutdown`), CRUD completo de pacientes (`GET/POST/PUT/PATCH/DELETE` soft delete, `restore`, `inactivos`, `PatchPaciente` con validación estricta de tipos), paginación por cursor `StartAfter` (`GetPage` y `GET /pacientes/page`) y controles clínicos (`GET/POST /pacientes/:id/controles`, `GET /pacientes/:id/controles/ultimo`, `GET/PUT/PATCH/DELETE /pacientes/:id/controles/:controlId`, `resumen` con `?desde=&hasta=`, `export`), `GET /health`, IMC, reporte analítico, alta masiva, búsqueda con filtros/orden/paginación, `stats`, `count`, exportación CSV con `altura`, filtro por edad y validaciones clínicas. |
-| Tests | `go test -cover -count=1 ./...` verde (135 tests top-level: `nutricontrol` 76.6%, `handlers` 88.3%, `models` [no statements], `pkg/firestore` 90.4%). |
-| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` en `actions/checkout@v7` + `actions/setup-go@v7` (Node.js 24) con `go test -race -cover -count=1 ./...` en verde (runs `45597881616`, `45799288074`, `45982386942`, `46133299193`, `46442775688` y `46647487239` en `32s` sin avisos Node 20). |
+| Código fuente | Servidor HTTP endurecido (`main.go`: `PORT`, `BODY_LIMIT`, `CORS_ALLOWED_ORIGINS`, `RATE_LIMIT_RPS`/`RATE_LIMIT_BURST` acotados a `100000` + `Retry-After` en `429`, `API_KEY` con `SHA-256`, `TRUST_PROXY`/`e.IPExtractor`, logging JSON `log/slog` vía `RequestLoggerWithConfig`/`RecoverWithConfig`, `strictJSONSerializer`, timeouts, `graceful shutdown`), CRUD completo de pacientes (`GET/POST/PUT/PATCH/DELETE` soft delete, `restore`, `inactivos`, `PatchPaciente` con validación estricta de tipos), paginación por cursor `StartAfter` (`GetPage` y `GET /pacientes/page`) y controles clínicos (`GET/POST /pacientes/:id/controles`, `GET /pacientes/:id/controles/ultimo`, `GET/PUT/PATCH/DELETE /pacientes/:id/controles/:controlId`, `resumen` con `?desde=&hasta=`, `export`), `GET /health`, IMC, reporte analítico, alta masiva, búsqueda con filtros/orden/paginación, `stats`, `count`, exportación CSV con `altura`, filtro por edad y validaciones clínicas. |
+| Tests | `go test -cover -count=1 ./...` verde (138 tests top-level: `nutricontrol` 77.9%, `handlers` 88.5%, `models` [no statements], `pkg/firestore` 90.4%). |
+| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` en `actions/checkout@v7` + `actions/setup-go@v7` (Node.js 24) con `go test -race -cover -count=1 ./...` en verde (runs `45597881616`, `45799288074`, `45982386942`, `46133299193`, `46442775688`, `46647487239` y `46864086014` en `26s` sin avisos Node 20). |
 | Docs | `PROJECT_INDEX.md` consolidado. `odd/task/estado-actual-proyecto.md` vigente. |
 | Seguimiento ODD | `odd/task/estado-actual-proyecto.md` vigente. `feature-c4-search.md` y `feature-b-paginacion-firestore.md` archivados en `odd/tasks/archive/`. |
 | Ignorados | `*.exe`, `*.dll`, `.atl/` vía `.gitignore` (commit `3f78f12`). |
@@ -474,7 +474,18 @@ go vet ./...                     # Verificación estándar
   - Suite verde (`135` tests top-level: `nutricontrol` `76.6%`, `handlers` `88.3%`, `models` `[no statements]`, `pkg/firestore` `90.4%`), auditoría independiente read-only `PASS` y CI `v1.0.25` run `46647487239` PASS en `32s` con `-race`.
   - Commit: `71ad56f fix: endurecer IPExtractor, tope de rate limit y comparación SHA-256 en API_KEY`.
 
-### 6.29 Dificultades acumuladas y decisiones de diseño
+### 6.29 Feature: Cobertura `500` en `GetPacientesPage`, cabecera `Retry-After` en `429` y logging estructurado (`log/slog`) + verificación CI `v1.0.26` (v1.0.27)
+
+- **Cobertura de error de almacenamiento en paginación (`handlers/paciente_test.go`):**
+  - Agregado `repoErrorGetPage` y `TestGetPacientesPageErrorRepositorio` ejercitando el `500` JSON controlado de `GetPacientesPage` ante errores de `repo.GetPage`.
+- **Observabilidad `log/slog` y `Retry-After` en `main.go` (cero dependencias nuevas):**
+  - Reemplazado `log` estándar y `middleware.Logger()` por `log/slog` JSON (`newStructuredLogger`, `slog.SetDefault` al arranque y `Logger *slog.Logger` en `serverConfig`), `newRequestLoggerMiddleware` (`LogURIPath`, `LogRoutePath`, sin query string ni headers auth) y `RecoverWithConfig` (`panic_recovered`).
+  - `calcRetryAfterSeconds` (entero RFC 9110 `>= 1`, tope `maxRetryAfterSeconds = 86400`) emitido en cabecera `Retry-After` tanto en `GET 429` como `HEAD 429`, junto a eventos `rate_limit_exceeded` y `auth_unauthorized`.
+- **Tests y verificación CI (`main_test.go`):**
+  - Agregados `TestCalcRetryAfterSeconds` y `TestNewEchoStructuredLogging` y ampliado `TestNewEchoRateLimit` (`138` tests top-level en verde: `nutricontrol` `77.9%`, `handlers` `88.5%`, `models` `[no statements]`, `pkg/firestore` `90.4%`; auditoría independiente read-only `PASS`; CI `v1.0.26` run `46864086014` PASS en `26s` con `-race`).
+  - Commits: `2918228` (`test: cubrir respuesta 500 de repositorio en GetPacientesPage`) y `da488dc` (`feat: agregar Retry-After en 429 y logging estructurado slog en main.go`).
+
+### 6.30 Dificultades acumuladas y decisiones de diseño
 
 1. **`c.Response().Body.Bytes()` no compila en Echo v4**: Echo v4 eliminó `.Body` de `*echo.Response`. En los tests se lee el cuerpo mediante `c.Response().Writer.(*httptest.ResponseRecorder).Body.Bytes()` (commit `b3754f1`).
 2. **Parámetros de ruta (`c.Param`) vacíos al invocar handlers directo en tests**: Echo v4 guarda `pnames` y `pvalues` en campos no exportados del contexto. Se creó el helper `setParam(c, key, value)` con `reflect` + `unsafe.Pointer` para inyectar parámetros en tests unitarios sin pasar por el router.
@@ -530,6 +541,9 @@ go vet ./...                     # Verificación estándar
 52. **Extractor legacy de Echo v4 vs `ExtractIPDirect()` por defecto**: omitir `e.IPExtractor` activa el extractor legacy de Echo que acepta `X-Forwarded-For` y `X-Real-IP` sin proxy delante; fijar `ExtractIPDirect()` por defecto cierra el spoofing directo y `TRUST_PROXY=true` habilita `ExtractIPFromXFFHeader(TrustLoopback, TrustLinkLocal, TrustPrivateNet)` para Cloud Run/proxies privados.
 53. **Overflow silencioso de `1e308` en `int(math.Ceil(rps))`**: `strconv.ParseFloat("1e308", 64)` es finito (`err == nil`) y desbordaba `Burst` a entero negativo rechazando todo con `429`; centralizar `clampRateLimit` (`100000`) en `resolveRateLimit` y `newEchoWithConfig` (y acotar `strconv.ErrRange` positivo) elimina el desbordamiento en ambas rutas.
 54. **Comparación `SHA-256` constante en `API_KEY`**: precalcular `sha256.Sum256([]byte(apiKey))` al iniciar el middleware y comparar slices de `32` bytes en `subtle.ConstantTimeCompare` elimina cualquier filtración teórica de longitud de clave sin añadir dependencias.
+55. **Asimetría `KeyAuth` vs `RateLimiter` en `RequestLoggerWithConfig`**: `RateLimiter` llama a `c.Error` y retorna `nil` (`v.Error == nil`), mientras `KeyAuth` retorna el `*echo.HTTPError` de `ErrorHandler` (`v.Error != nil`), lo que en fase RED clasificaba rechazos `401` como `ERROR`; restringir `slog.LevelError` a `v.Status >= 500 || (v.Error != nil && v.Status < 400)` deja `401`/`429` en `WARN`.
+56. **Privacidad clínica y de secretos en `log/slog`**: usar `LogURIPath`/`c.Request().URL.Path` (omitiendo `LogURI` con query strings como `?nombre=...`), dejar `LogHeaders` en `nil` y no registrar `err.Error()` en `auth_unauthorized` evita fugar filtros clínicos ni tokens en logs, mientras `Logger *slog.Logger` en `serverConfig` permite tests aislados sin estado global.
+57. **Cálculo acotado de `Retry-After` entero en `429`**: `calcRetryAfterSeconds` aplica `math.Ceil(1.0/rps)` acotado a `maxRetryAfterSeconds = 86400` para evitar valores cero/decimales y overflows `+Inf` en `rps` subnormales (`1e-309`), preservando la cabecera en `GET 429` y `HEAD 429`.
 
 ## 7. Convenciones de entrega
 
