@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -3753,4 +3754,30 @@ func TestGetPacientesPageLimitesYCursorInvalido(t *testing.T) {
 		assert.Empty(t, resp.Items)
 		assert.Equal(t, "", resp.NextCursor)
 	})
+}
+
+type repoErrorGetPage struct {
+	*firestore.MockPacienteRepository
+	err error
+}
+
+func (r *repoErrorGetPage) GetPage(ctx context.Context, limit int, cursor string) ([]models.Paciente, string, error) {
+	return nil, "", r.err
+}
+
+// TestGetPacientesPageErrorRepositorio verifica que un fallo de almacenamiento responda 500 JSON controlado.
+func TestGetPacientesPageErrorRepositorio(t *testing.T) {
+	e := echo.New()
+	repo := &repoErrorGetPage{
+		MockPacienteRepository: firestore.NewMockPacienteRepository(),
+		err:                    errors.New("fallo simulado de firestore"),
+	}
+	SetupRoutes(e, repo)
+
+	req := httptest.NewRequest(http.MethodGet, "/pacientes/page?limit=5", nil)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Contains(t, rec.Body.String(), "Error al obtener pacientes paginados")
 }
