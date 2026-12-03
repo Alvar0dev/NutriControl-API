@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -29,16 +29,17 @@ import (
 )
 
 const (
-	defaultAddr         = ":8080"
-	defaultBodyLimit    = "1M"
-	defaultRateLimitTTL = 3 * time.Minute
-	maxRateLimitRPS     = 100000
-	maxRateLimitBurst   = 100000
-	readHeaderTimeout   = 5 * time.Second
-	readTimeout         = 15 * time.Second
-	writeTimeout        = 15 * time.Second
-	idleTimeout         = 60 * time.Second
-	shutdownTimeout     = 10 * time.Second
+	defaultAddr          = ":8080"
+	defaultBodyLimit     = "1M"
+	defaultRateLimitTTL  = 3 * time.Minute
+	maxRateLimitRPS      = 100000
+	maxRateLimitBurst    = 100000
+	maxRetryAfterSeconds = 86400
+	readHeaderTimeout    = 5 * time.Second
+	readTimeout          = 15 * time.Second
+	writeTimeout         = 15 * time.Second
+	idleTimeout          = 60 * time.Second
+	shutdownTimeout      = 10 * time.Second
 )
 
 type serverConfig struct {
@@ -49,6 +50,30 @@ type serverConfig struct {
 	RateLimitBurst     int
 	APIKey             string
 	TrustProxy         bool
+	Logger             *slog.Logger
+}
+
+// newStructuredLogger construye un logger JSON estándar (log/slog) sobre w.
+func newStructuredLogger(w io.Writer) *slog.Logger {
+	if w == nil {
+		w = io.Discard
+	}
+	return slog.New(slog.NewJSONHandler(w, nil))
+}
+
+// calcRetryAfterSeconds calcula los segundos enteros para Retry-After (>= 1, acotado a 86400s).
+func calcRetryAfterSeconds(rps float64) int {
+	if rps <= 0 || math.IsNaN(rps) || math.IsInf(rps, 0) {
+		return 1
+	}
+	secs := math.Ceil(1.0 / rps)
+	if math.IsInf(secs, 0) || secs >= float64(maxRetryAfterSeconds) {
+		return maxRetryAfterSeconds
+	}
+	if secs < 1 {
+		return 1
+	}
+	return int(secs)
 }
 
 // resolveAddr normaliza el valor de la variable de entorno PORT al formato ":<puerto>".
@@ -72,7 +97,7 @@ func resolveBodyLimit(limitEnv string) string {
 	}
 	parsed, err := bytes.Parse(limit)
 	if err != nil || parsed <= 0 {
-		log.Printf("BODY_LIMIT inválido (%q), usando valor por defecto %s", limitEnv, defaultBodyLimit)
+		slog.Warn("BODY_LIMIT inválido, usando valor por defecto", slog.String("raw", limitEnv), slog.String("default", defaultBodyLimit))
 		return defaultBodyLimit
 	}
 	return limit
@@ -117,13 +142,13 @@ func resolveRateLimit(rpsEnv, burstEnv string) (float64, int) {
 	}
 	rps, err := strconv.ParseFloat(rawRPS, 64)
 	if err != nil || math.IsNaN(rps) || math.IsInf(rps, 0) || rps <= 0 {
-		log.Printf("RATE_LIMIT_RPS inválido (%q), rate limiting desactivado", rpsEnv)
+		slog.Warn("RATE_LIMIT_RPS inválido, rate limiting desactivado", slog.String("raw", rpsEnv))
 		return 0, 0
 	}
 
 	clampedRPS, defaultBurst, rpsClamped, _ := clampRateLimit(rps, 0)
 	if rpsClamped {
-		log.Printf("RATE_LIMIT_RPS excede el máximo (%g), acotado a %d", rps, maxRateLimitRPS)
+		slog.Warn("RATE_LIMIT_RPS excede el máximo, acotado", slog.Float64("raw_rps", rps), slog.Int("max_rps", maxRateLimitRPS))
 	}
 
 	rawBurst := strings.TrimSpace(burstEnv)
@@ -132,17 +157,17 @@ func resolveRateLimit(rpsEnv, burstEnv string) (float64, int) {
 	}
 	parsedBurst, err := strconv.Atoi(rawBurst)
 	if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(rawBurst, "-") {
-		log.Printf("RATE_LIMIT_BURST excede el máximo (%q), acotado a %d", burstEnv, maxRateLimitBurst)
+		slog.Warn("RATE_LIMIT_BURST excede el máximo, acotado", slog.String("raw", burstEnv), slog.Int("max_burst", maxRateLimitBurst))
 		return clampedRPS, maxRateLimitBurst
 	}
 	if err != nil || parsedBurst <= 0 {
-		log.Printf("RATE_LIMIT_BURST inválido (%q), usando ráfaga por defecto %d", burstEnv, defaultBurst)
+		slog.Warn("RATE_LIMIT_BURST inválido, usando ráfaga por defecto", slog.String("raw", burstEnv), slog.Int("default_burst", defaultBurst))
 		return clampedRPS, defaultBurst
 	}
 
 	_, finalBurst, _, burstClamped := clampRateLimit(clampedRPS, parsedBurst)
 	if burstClamped {
-		log.Printf("RATE_LIMIT_BURST excede el máximo (%d), acotado a %d", parsedBurst, maxRateLimitBurst)
+		slog.Warn("RATE_LIMIT_BURST excede el máximo, acotado", slog.Int("raw_burst", parsedBurst), slog.Int("max_burst", maxRateLimitBurst))
 	}
 	return clampedRPS, finalBurst
 }
@@ -152,7 +177,7 @@ func resolveRateLimit(rpsEnv, burstEnv string) (float64, int) {
 func resolveAPIKey(apiKeyEnv string) string {
 	key := strings.TrimSpace(apiKeyEnv)
 	if key == "" && apiKeyEnv != "" {
-		log.Printf("API_KEY solo contiene espacios, autenticación desactivada")
+		slog.Warn("API_KEY solo contiene espacios, autenticación desactivada")
 	}
 	return key
 }
@@ -166,7 +191,7 @@ func resolveTrustProxy(trustProxyEnv string) bool {
 	}
 	parsed, err := strconv.ParseBool(raw)
 	if err != nil {
-		log.Printf("TRUST_PROXY inválido (%q), usando false por defecto", trustProxyEnv)
+		slog.Warn("TRUST_PROXY inválido, usando false por defecto", slog.String("raw", trustProxyEnv))
 		return false
 	}
 	return parsed
@@ -209,8 +234,52 @@ func (strictJSONSerializer) Deserialize(c echo.Context, i any) error {
 	return json.Unmarshal(body, i)
 }
 
-// newEchoWithConfig construye Echo con middlewares operativos, IPExtractor seguro, protección de entrada (CORS, RateLimit, API Key opcionales, BodyLimit) y rutas.
+// newRequestLoggerMiddleware registra cada petición HTTP vía log/slog omitiendo el query string para no exponer filtros clínicos.
+func newRequestLoggerMiddleware(logger *slog.Logger) echo.MiddlewareFunc {
+	return middleware.RequestLoggerWithConfig(middleware.RequestLoggerConfig{
+		LogLatency:      true,
+		LogRemoteIP:     true,
+		LogMethod:       true,
+		LogURIPath:      true,
+		LogRoutePath:    true,
+		LogRequestID:    true,
+		LogStatus:       true,
+		LogError:        true,
+		LogResponseSize: true,
+		HandleError:     true,
+		LogValuesFunc: func(c echo.Context, v middleware.RequestLoggerValues) error {
+			level := slog.LevelInfo
+			if v.Status >= http.StatusInternalServerError || (v.Error != nil && v.Status < http.StatusBadRequest) {
+				level = slog.LevelError
+			} else if v.Status == http.StatusTooManyRequests || v.Status == http.StatusUnauthorized {
+				level = slog.LevelWarn
+			}
+			attrs := []slog.Attr{
+				slog.String("method", v.Method),
+				slog.String("path", v.URIPath),
+				slog.String("route", v.RoutePath),
+				slog.Int("status", v.Status),
+				slog.Duration("latency", v.Latency),
+				slog.String("remote_ip", v.RemoteIP),
+				slog.String("request_id", v.RequestID),
+				slog.Int64("bytes_out", v.ResponseSize),
+			}
+			if v.Error != nil {
+				attrs = append(attrs, slog.String("error", v.Error.Error()))
+			}
+			logger.LogAttrs(c.Request().Context(), level, "http_request", attrs...)
+			return nil
+		},
+	})
+}
+
+// newEchoWithConfig construye Echo con middlewares operativos, IPExtractor seguro, observabilidad slog, protección de entrada (CORS, RateLimit con Retry-After, API Key opcionales, BodyLimit) y rutas.
 func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *echo.Echo {
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
 	e := echo.New()
 	e.HideBanner = true
 	e.JSONSerializer = strictJSONSerializer{}
@@ -225,8 +294,19 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 	}
 
 	e.Use(middleware.RequestID())
-	e.Use(middleware.Logger())
-	e.Use(middleware.Recover())
+	e.Use(newRequestLoggerMiddleware(logger))
+	e.Use(middleware.RecoverWithConfig(middleware.RecoverConfig{
+		LogErrorFunc: func(c echo.Context, err error, stack []byte) error {
+			logger.Error("panic_recovered",
+				slog.Any("error", err),
+				slog.String("method", c.Request().Method),
+				slog.String("path", c.Request().URL.Path),
+				slog.String("route", c.Path()),
+				slog.String("request_id", c.Response().Header().Get(echo.HeaderXRequestID)),
+			)
+			return err
+		},
+	}))
 	if len(cfg.CORSAllowedOrigins) > 0 {
 		e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
 			AllowOrigins:     cfg.CORSAllowedOrigins,
@@ -237,6 +317,8 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 	}
 	if cfg.RateLimitRPS > 0 && !math.IsNaN(cfg.RateLimitRPS) && !math.IsInf(cfg.RateLimitRPS, 0) {
 		rateRPS, burst, _, _ := clampRateLimit(cfg.RateLimitRPS, cfg.RateLimitBurst)
+		retryAfterSecs := calcRetryAfterSeconds(rateRPS)
+		retryAfterHeader := strconv.Itoa(retryAfterSecs)
 		limiterStore := middleware.NewRateLimiterMemoryStoreWithConfig(middleware.RateLimiterMemoryStoreConfig{
 			Rate:      rate.Limit(rateRPS),
 			Burst:     burst,
@@ -248,6 +330,15 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 			},
 			Store: limiterStore,
 			DenyHandler: func(c echo.Context, identifier string, err error) error {
+				c.Response().Header().Set(echo.HeaderRetryAfter, retryAfterHeader)
+				logger.Warn("rate_limit_exceeded",
+					slog.String("remote_ip", identifier),
+					slog.String("method", c.Request().Method),
+					slog.String("path", c.Request().URL.Path),
+					slog.String("route", c.Path()),
+					slog.String("request_id", c.Response().Header().Get(echo.HeaderXRequestID)),
+					slog.Int("retry_after_seconds", retryAfterSecs),
+				)
 				return echo.NewHTTPError(http.StatusTooManyRequests, map[string]string{
 					"error": "Demasiadas peticiones, intente nuevamente más tarde",
 				})
@@ -270,6 +361,13 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 				return subtle.ConstantTimeCompare(providedKeyHash[:], expectedKeyHash[:]) == 1, nil
 			},
 			ErrorHandler: func(err error, c echo.Context) error {
+				logger.Warn("auth_unauthorized",
+					slog.String("remote_ip", c.RealIP()),
+					slog.String("method", c.Request().Method),
+					slog.String("path", c.Request().URL.Path),
+					slog.String("route", c.Path()),
+					slog.String("request_id", c.Response().Header().Get(echo.HeaderXRequestID)),
+				)
 				return echo.NewHTTPError(http.StatusUnauthorized, map[string]string{
 					"error": "No autorizado",
 				})
@@ -347,6 +445,9 @@ func runServer(ctx context.Context, srv *http.Server, timeout time.Duration) err
 }
 
 func main() {
+	logger := newStructuredLogger(os.Stdout)
+	slog.SetDefault(logger)
+
 	var repo firestore.PacienteRepository
 	var err error
 
@@ -365,31 +466,41 @@ func main() {
 		if projectID != "" {
 			repo, err = firestore.NewPacienteFirestoreRepo(context.Background(), projectID)
 			if err == nil {
-				log.Println("Usando repositorio Firestore real")
+				logger.Info("repositorio inicializado", slog.String("storage", "firestore"))
 			} else {
-				log.Printf("Error al inicializar Firestore: %v. Cambiando a mock.", err)
+				logger.Warn("error al inicializar Firestore, cambiando a mock", slog.Any("error", err))
 				useMock = true
 			}
 		} else {
-			log.Println("GCP_PROJECT_ID no está definido. Cambiando a mock.")
+			logger.Info("GCP_PROJECT_ID no está definido, cambiando a mock")
 			useMock = true
 		}
 	}
 
 	if useMock {
 		repo = firestore.NewMockPacienteRepository()
-		log.Println("Usando repositorio mock (para desarrollo y testing)")
+		logger.Info("repositorio inicializado", slog.String("storage", "mock"))
 	}
 
 	cfg := loadServerConfig()
+	cfg.Logger = logger
 	srv := newServerWithConfig(cfg, repo)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("Iniciando servidor en %s (body_limit=%s, cors_origins=%d, rate_limit_rps=%g, rate_limit_burst=%d, auth_enabled=%t, trust_proxy=%t)", cfg.Addr, cfg.BodyLimit, len(cfg.CORSAllowedOrigins), cfg.RateLimitRPS, cfg.RateLimitBurst, cfg.APIKey != "", cfg.TrustProxy)
+	logger.Info("iniciando servidor HTTP",
+		slog.String("addr", cfg.Addr),
+		slog.String("body_limit", cfg.BodyLimit),
+		slog.Int("cors_origins", len(cfg.CORSAllowedOrigins)),
+		slog.Float64("rate_limit_rps", cfg.RateLimitRPS),
+		slog.Int("rate_limit_burst", cfg.RateLimitBurst),
+		slog.Bool("auth_enabled", cfg.APIKey != ""),
+		slog.Bool("trust_proxy", cfg.TrustProxy),
+	)
 	if err := runServer(ctx, srv, shutdownTimeout); err != nil {
-		log.Fatalf("Error en servidor HTTP: %v", err)
+		logger.Error("error en servidor HTTP", slog.Any("error", err))
+		os.Exit(1)
 	}
-	log.Println("Servidor detenido correctamente")
+	logger.Info("servidor detenido correctamente")
 }

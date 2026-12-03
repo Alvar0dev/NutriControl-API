@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -204,6 +206,29 @@ func TestResolveTrustProxy(t *testing.T) {
 	for _, tc := range casos {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.expected, resolveTrustProxy(tc.envVal))
+		})
+	}
+}
+
+func TestCalcRetryAfterSeconds(t *testing.T) {
+	casos := []struct {
+		name     string
+		rps      float64
+		expected int
+	}{
+		{name: "rps alto redondea al minimo 1 segundo", rps: 15, expected: 1},
+		{name: "rps exacto 1 devuelve 1 segundo", rps: 1.0, expected: 1},
+		{name: "rps 0.5 devuelve 2 segundos", rps: 0.5, expected: 2},
+		{name: "rps 0.001 devuelve 1000 segundos", rps: 0.001, expected: 1000},
+		{name: "rps minimo positivo se acota al maximo permitido", rps: 1e-12, expected: maxRetryAfterSeconds},
+		{name: "rps subnormal extremo se acota sin overflow", rps: 1e-309, expected: maxRetryAfterSeconds},
+		{name: "rps cero devuelve 1 seguro", rps: 0, expected: 1},
+		{name: "rps negativo devuelve 1 seguro", rps: -5, expected: 1},
+	}
+
+	for _, tc := range casos {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, calcRetryAfterSeconds(tc.rps))
 		})
 	}
 }
@@ -483,6 +508,7 @@ func TestNewEchoRateLimit(t *testing.T) {
 		assert.Contains(t, recLimited.Body.String(), `"error"`)
 		assert.Contains(t, recLimited.Body.String(), "Demasiadas peticiones")
 		assert.Equal(t, "http://localhost:3000", recLimited.Header().Get(echo.HeaderAccessControlAllowOrigin))
+		assert.Equal(t, "1000", recLimited.Header().Get(echo.HeaderRetryAfter))
 
 		// Otra IP mantiene su propia cuota intacta
 		reqIP2 := httptest.NewRequest(http.MethodGet, "/pacientes", nil)
@@ -508,13 +534,37 @@ func TestNewEchoRateLimit(t *testing.T) {
 			assert.Equal(t, http.StatusNoContent, recOpt.Code)
 		}
 
-		// HEAD bloqueado devuelve 429 sin cuerpo
+		// HEAD bloqueado devuelve 429 sin cuerpo y conserva Retry-After
 		reqHead := httptest.NewRequest(http.MethodHead, "/pacientes", nil)
 		reqHead.RemoteAddr = ip1
 		recHead := httptest.NewRecorder()
 		e.ServeHTTP(recHead, reqHead)
 		assert.Equal(t, http.StatusTooManyRequests, recHead.Code)
+		assert.Equal(t, "1000", recHead.Header().Get(echo.HeaderRetryAfter))
 		assert.Empty(t, recHead.Body.String())
+	})
+
+	t.Run("RPS alto emite Retry-After minimo de 1 segundo al agotar rafaga", func(t *testing.T) {
+		repo := firestore.NewMockPacienteRepository()
+		e := newEchoWithConfig(repo, serverConfig{
+			Addr:           ":8080",
+			BodyLimit:      defaultBodyLimit,
+			RateLimitRPS:   15,
+			RateLimitBurst: 1,
+		})
+
+		req1 := httptest.NewRequest(http.MethodGet, "/pacientes", nil)
+		req1.RemoteAddr = "203.0.113.30:1234"
+		rec1 := httptest.NewRecorder()
+		e.ServeHTTP(rec1, req1)
+		assert.Equal(t, http.StatusOK, rec1.Code)
+
+		req2 := httptest.NewRequest(http.MethodGet, "/pacientes", nil)
+		req2.RemoteAddr = "203.0.113.30:1234"
+		rec2 := httptest.NewRecorder()
+		e.ServeHTTP(rec2, req2)
+		assert.Equal(t, http.StatusTooManyRequests, rec2.Code)
+		assert.Equal(t, "1", rec2.Header().Get(echo.HeaderRetryAfter))
 	})
 
 	t.Run("serverConfig directo con RPS astronomico o burst fuera de tope no desbordan", func(t *testing.T) {
@@ -825,6 +875,97 @@ func TestNewEchoAPIKeyAuth(t *testing.T) {
 		e.ServeHTTP(rec2, req2)
 		assert.Equal(t, http.StatusTooManyRequests, rec2.Code)
 	})
+}
+
+func TestNewEchoStructuredLogging(t *testing.T) {
+	var logBuf bytes.Buffer
+	repo := firestore.NewMockPacienteRepository()
+	e := newEchoWithConfig(repo, serverConfig{
+		Addr:           ":8080",
+		BodyLimit:      defaultBodyLimit,
+		RateLimitRPS:   0.5,
+		RateLimitBurst: 1,
+		APIKey:         "clave-ultra-secreta-12345",
+		Logger:         newStructuredLogger(&logBuf),
+	})
+
+	// 1. Petición pública exitosa: emite evento http_request JSON sin consumir cuota
+	reqOK := httptest.NewRequest(http.MethodGet, "/health", nil)
+	reqOK.Header.Set(echo.HeaderXRequestID, "req-slog-1")
+	recOK := httptest.NewRecorder()
+	e.ServeHTTP(recOK, reqOK)
+	require.Equal(t, http.StatusOK, recOK.Code)
+
+	// 2. Petición con token inválido y query param clínico: emite auth_unauthorized + http_request (401)
+	// sin filtrar el secreto ni el query string completo en logs
+	reqAuth := httptest.NewRequest(http.MethodGet, "/pacientes?nombre=PacienteSensible", nil)
+	reqAuth.RemoteAddr = "198.51.100.70:1234"
+	reqAuth.Header.Set(echo.HeaderAuthorization, "Bearer token-falso-no-filtrar")
+	reqAuth.Header.Set(echo.HeaderXRequestID, "req-slog-2")
+	recAuth := httptest.NewRecorder()
+	e.ServeHTTP(recAuth, reqAuth)
+	require.Equal(t, http.StatusUnauthorized, recAuth.Code)
+
+	// 3. Petición posterior desde la misma IP agota ráfaga (1): emite rate_limit_exceeded + http_request (429) y Retry-After: 2
+	reqRate := httptest.NewRequest(http.MethodGet, "/pacientes", nil)
+	reqRate.RemoteAddr = "198.51.100.70:1234"
+	reqRate.Header.Set(echo.HeaderXRequestID, "req-slog-3")
+	recRate := httptest.NewRecorder()
+	e.ServeHTTP(recRate, reqRate)
+	require.Equal(t, http.StatusTooManyRequests, recRate.Code)
+	assert.Equal(t, "2", recRate.Header().Get(echo.HeaderRetryAfter))
+
+	rawLogs := logBuf.String()
+	assert.NotContains(t, rawLogs, "clave-ultra-secreta-12345")
+	assert.NotContains(t, rawLogs, "token-falso-no-filtrar")
+	assert.NotContains(t, rawLogs, "PacienteSensible")
+
+	lines := strings.Split(strings.TrimSpace(rawLogs), "\n")
+	require.GreaterOrEqual(t, len(lines), 5)
+
+	var eventos []map[string]any
+	for _, line := range lines {
+		var entry map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &entry))
+		eventos = append(eventos, entry)
+	}
+
+	tieneEvento := func(msg, level string, extra func(map[string]any) bool) bool {
+		for _, ev := range eventos {
+			if ev["msg"] == msg && ev["level"] == level && extra(ev) {
+				return true
+			}
+		}
+		return false
+	}
+
+	assert.True(t, tieneEvento("http_request", "INFO", func(ev map[string]any) bool {
+		return ev["method"] == http.MethodGet &&
+			ev["path"] == "/health" &&
+			ev["status"] == float64(http.StatusOK) &&
+			ev["request_id"] == "req-slog-1"
+	}))
+	assert.True(t, tieneEvento("auth_unauthorized", "WARN", func(ev map[string]any) bool {
+		return ev["path"] == "/pacientes" &&
+			ev["route"] == "/pacientes" &&
+			ev["remote_ip"] == "198.51.100.70" &&
+			ev["request_id"] == "req-slog-2"
+	}))
+	assert.True(t, tieneEvento("http_request", "WARN", func(ev map[string]any) bool {
+		return ev["path"] == "/pacientes" &&
+			ev["status"] == float64(http.StatusUnauthorized) &&
+			ev["request_id"] == "req-slog-2"
+	}))
+	assert.True(t, tieneEvento("rate_limit_exceeded", "WARN", func(ev map[string]any) bool {
+		return ev["remote_ip"] == "198.51.100.70" &&
+			ev["retry_after_seconds"] == float64(2) &&
+			ev["request_id"] == "req-slog-3"
+	}))
+	assert.True(t, tieneEvento("http_request", "WARN", func(ev map[string]any) bool {
+		return ev["path"] == "/pacientes" &&
+			ev["status"] == float64(http.StatusTooManyRequests) &&
+			ev["request_id"] == "req-slog-3"
+	}))
 }
 
 var _ io.ReadCloser = (*partialLimitReader)(nil)
