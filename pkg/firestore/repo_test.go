@@ -562,3 +562,30 @@ func TestFirestoreRepoGetPage(t *testing.T) {
 	}
 	assert.Equal(t, []string{ids[0], ids[1], ids[2], ids[3]}, recorridos)
 }
+
+func TestFirestoreRepoPing(t *testing.T) {
+	ctx := context.Background()
+
+	var nilRepo *PacienteFirestoreRepo
+	assert.Error(t, nilRepo.Ping(ctx))
+	assert.Error(t, (&PacienteFirestoreRepo{}).Ping(ctx))
+
+	repo := newTestFirestoreRepo(t)
+	// Colección vacía debe considerarse disponible
+	require.NoError(t, repo.Ping(ctx))
+
+	// Colección con datos también responde sin error
+	_, err := repo.Create(ctx, models.Paciente{Nombre: "Ready Probe", Edad: 30, Peso: 70})
+	require.NoError(t, err)
+	require.NoError(t, repo.Ping(ctx))
+
+	// Contexto cancelado retorna error de contexto
+	ctxCancelado, cancel := context.WithCancel(ctx)
+	cancel()
+	assert.ErrorIs(t, repo.Ping(ctxCancelado), context.Canceled)
+
+	// Cliente cerrado falla explícitamente
+	repoCerrado := newTestFirestoreRepo(t)
+	require.NoError(t, repoCerrado.client.Close())
+	assert.Error(t, repoCerrado.Ping(ctx))
+}

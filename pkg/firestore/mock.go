@@ -307,3 +307,14 @@ func (m *MockPacienteRepository) DeleteControl(ctx context.Context, pacienteID, 
 	}
 	return fmt.Errorf("%w con ID %s", ErrControlNoEncontrado, controlID)
 }
+
+// Ping verifica disponibilidad en memoria respetando la cancelación del contexto.
+func (m *MockPacienteRepository) Ping(ctx context.Context) error {
+	if m == nil {
+		return fmt.Errorf("repositorio mock no inicializado")
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	return ctx.Err()
+}

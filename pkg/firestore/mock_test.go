@@ -547,3 +547,15 @@ func TestMockConcurrencia(t *testing.T) {
 		assert.True(t, original.Equal(*inactivos2[0].DeletedAt))
 	})
 }
+
+func TestMockPing(t *testing.T) {
+	var nilRepo *MockPacienteRepository
+	assert.Error(t, nilRepo.Ping(context.Background()))
+
+	repo := NewMockPacienteRepository()
+	assert.NoError(t, repo.Ping(context.Background()))
+
+	ctxCancelado, cancel := context.WithCancel(context.Background())
+	cancel()
+	assert.ErrorIs(t, repo.Ping(ctxCancelado), context.Canceled)
+}

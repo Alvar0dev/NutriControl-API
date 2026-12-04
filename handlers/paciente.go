@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -1060,14 +1061,56 @@ func GetResumenControlesPaciente(c echo.Context, repo firestore.PacienteReposito
 	return c.JSON(http.StatusOK, resumen)
 }
 
-// HealthCheck devuelve el estado operativo del servicio y el modo de persistencia activo.
-func HealthCheck(c echo.Context, repo firestore.PacienteRepository) error {
-	storage := "firestore"
-	if _, isMock := repo.(*firestore.MockPacienteRepository); isMock {
-		storage = "mock"
+const readyCheckTimeout = 2 * time.Second
+
+func storageMode(repo firestore.PacienteRepository) string {
+	if repo == nil {
+		return "unknown"
 	}
+	if _, isMock := repo.(*firestore.MockPacienteRepository); isMock {
+		return "mock"
+	}
+	return "firestore"
+}
+
+// HealthCheck devuelve el estado operativo del servicio (liveness) y el modo de persistencia activo.
+func HealthCheck(c echo.Context, repo firestore.PacienteRepository) error {
 	return c.JSON(http.StatusOK, map[string]string{
 		"status":  "ok",
+		"storage": storageMode(repo),
+	})
+}
+
+// ReadyCheck verifica conectividad real con el almacenamiento activo antes de aceptar tráfico (readiness).
+func ReadyCheck(c echo.Context, repo firestore.PacienteRepository) error {
+	storage := storageMode(repo)
+	if repo == nil {
+		return c.JSON(http.StatusServiceUnavailable, map[string]string{
+			"status":  "not_ready",
+			"storage": storage,
+			"error":   "Repositorio no disponible",
+		})
+	}
+
+	probeCtx, cancel := context.WithTimeout(c.Request().Context(), readyCheckTimeout)
+	defer cancel()
+
+	var err error
+	if checker, ok := repo.(firestore.ReadinessChecker); ok {
+		err = checker.Ping(probeCtx)
+	} else {
+		_, _, err = repo.GetPage(probeCtx, 1, "")
+	}
+	if err != nil {
+		return c.JSON(http.StatusServiceUnavailable, map[string]string{
+			"status":  "not_ready",
+			"storage": storage,
+			"error":   "Almacenamiento no disponible",
+		})
+	}
+
+	return c.JSON(http.StatusOK, map[string]string{
+		"status":  "ready",
 		"storage": storage,
 	})
 }
@@ -1261,6 +1304,9 @@ func ExportControlesPacienteCSV(c echo.Context, repo firestore.PacienteRepositor
 func SetupRoutes(e *echo.Echo, repo firestore.PacienteRepository) {
 	e.GET("/health", func(c echo.Context) error {
 		return HealthCheck(c, repo)
+	})
+	e.GET("/ready", func(c echo.Context) error {
+		return ReadyCheck(c, repo)
 	})
 	e.GET("/pacientes", func(c echo.Context) error {
 		return GetPacientes(c, repo)

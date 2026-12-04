@@ -373,3 +373,21 @@ func (r *PacienteFirestoreRepo) DeleteControl(ctx context.Context, pacienteID, c
 	_, err = docRef.Delete(ctx)
 	return err
 }
+
+// Ping verifica conectividad ligera con Cloud Firestore consultando a lo sumo un ID de documento.
+func (r *PacienteFirestoreRepo) Ping(ctx context.Context) error {
+	if r == nil || r.col == nil {
+		return fmt.Errorf("repositorio Firestore no inicializado")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	iter := r.col.Select(firestore.DocumentID).Limit(1).Documents(ctx)
+	defer iter.Stop()
+
+	_, err := iter.Next()
+	if err != nil && err != iterator.Done {
+		return err
+	}
+	return nil
+}

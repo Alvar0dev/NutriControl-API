@@ -326,7 +326,10 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 		})
 		e.Use(middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{
 			Skipper: func(c echo.Context) bool {
-				return c.Request().Method == http.MethodOptions || c.Path() == "/health"
+				if c.Request().Method == http.MethodOptions {
+					return true
+				}
+				return c.Request().Method == http.MethodGet && (c.Path() == "/health" || c.Path() == "/ready")
 			},
 			Store: limiterStore,
 			DenyHandler: func(c echo.Context, identifier string, err error) error {
@@ -352,7 +355,7 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 				if c.Request().Method == http.MethodOptions {
 					return true
 				}
-				return c.Request().Method == http.MethodGet && (c.Path() == "/health" || c.Path() == "/")
+				return c.Request().Method == http.MethodGet && (c.Path() == "/health" || c.Path() == "/ready" || c.Path() == "/")
 			},
 			KeyLookup:  "header:" + echo.HeaderAuthorization + ",header:X-API-Key",
 			AuthScheme: "Bearer",

@@ -30,3 +30,8 @@ type PacienteRepository interface {
 	UpdateControl(ctx context.Context, pacienteID, controlID string, control models.ControlClinico) (*models.ControlClinico, error)
 	DeleteControl(ctx context.Context, pacienteID, controlID string) error
 }
+
+// ReadinessChecker permite comprobar de forma ligera la conectividad real con el almacenamiento.
+type ReadinessChecker interface {
+	Ping(ctx context.Context) error
+}

@@ -517,13 +517,15 @@ func TestNewEchoRateLimit(t *testing.T) {
 		e.ServeHTTP(recIP2, reqIP2)
 		assert.Equal(t, http.StatusOK, recIP2.Code)
 
-		// /health y preflight OPTIONS siguen permitidos incluso para ip1 bloqueada
+		// /health, /ready (GET) y preflight OPTIONS siguen permitidos incluso para ip1 bloqueada
 		for i := 0; i < 3; i++ {
-			reqHealth := httptest.NewRequest(http.MethodGet, "/health", nil)
-			reqHealth.RemoteAddr = ip1
-			recHealth := httptest.NewRecorder()
-			e.ServeHTTP(recHealth, reqHealth)
-			assert.Equal(t, http.StatusOK, recHealth.Code)
+			for _, probePath := range []string{"/health", "/ready"} {
+				reqProbe := httptest.NewRequest(http.MethodGet, probePath, nil)
+				reqProbe.RemoteAddr = ip1
+				recProbe := httptest.NewRecorder()
+				e.ServeHTTP(recProbe, reqProbe)
+				assert.Equal(t, http.StatusOK, recProbe.Code)
+			}
 
 			reqOpt := httptest.NewRequest(http.MethodOptions, "/pacientes", nil)
 			reqOpt.RemoteAddr = ip1
@@ -533,6 +535,13 @@ func TestNewEchoRateLimit(t *testing.T) {
 			e.ServeHTTP(recOpt, reqOpt)
 			assert.Equal(t, http.StatusNoContent, recOpt.Code)
 		}
+
+		// POST /ready no exime el rate limiter
+		reqPostReady := httptest.NewRequest(http.MethodPost, "/ready", nil)
+		reqPostReady.RemoteAddr = ip1
+		recPostReady := httptest.NewRecorder()
+		e.ServeHTTP(recPostReady, reqPostReady)
+		assert.Equal(t, http.StatusTooManyRequests, recPostReady.Code)
 
 		// HEAD bloqueado devuelve 429 sin cuerpo y conserva Retry-After
 		reqHead := httptest.NewRequest(http.MethodHead, "/pacientes", nil)
@@ -701,7 +710,7 @@ func TestNewEchoAPIKeyAuth(t *testing.T) {
 		assert.Equal(t, http.StatusOK, rec.Code)
 	})
 
-	t.Run("con API_KEY exime GET /health, GET / y preflight OPTIONS incluyendo X-API-Key en CORS", func(t *testing.T) {
+	t.Run("con API_KEY exime GET /health, GET /ready, GET / y preflight OPTIONS incluyendo X-API-Key en CORS", func(t *testing.T) {
 		repo := firestore.NewMockPacienteRepository()
 		e := newEchoWithConfig(repo, serverConfig{
 			Addr:               ":8080",
@@ -715,6 +724,7 @@ func TestNewEchoAPIKeyAuth(t *testing.T) {
 			body string
 		}{
 			{path: "/health", body: `"status":"ok"`},
+			{path: "/ready", body: `"status":"ready"`},
 			{path: "/", body: "API NutriControl Operativa"},
 		} {
 			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
@@ -723,6 +733,12 @@ func TestNewEchoAPIKeyAuth(t *testing.T) {
 			assert.Equal(t, http.StatusOK, rec.Code)
 			assert.Contains(t, rec.Body.String(), tc.body)
 		}
+
+		// POST /ready sin credencial sigue rechazando con 401
+		reqPostReady := httptest.NewRequest(http.MethodPost, "/ready", nil)
+		recPostReady := httptest.NewRecorder()
+		e.ServeHTTP(recPostReady, reqPostReady)
+		assert.Equal(t, http.StatusUnauthorized, recPostReady.Code)
 
 		reqOpt := httptest.NewRequest(http.MethodOptions, "/pacientes", nil)
 		reqOpt.Header.Set(echo.HeaderOrigin, "http://localhost:3000")
@@ -966,6 +982,48 @@ func TestNewEchoStructuredLogging(t *testing.T) {
 			ev["status"] == float64(http.StatusTooManyRequests) &&
 			ev["request_id"] == "req-slog-3"
 	}))
+}
+
+type repoReadyFailingMock struct {
+	*firestore.MockPacienteRepository
+	err error
+}
+
+func (r *repoReadyFailingMock) Ping(ctx context.Context) error {
+	return r.err
+}
+
+func TestNewEchoReadyCheck503YLogging(t *testing.T) {
+	var logBuf bytes.Buffer
+	repo := &repoReadyFailingMock{
+		MockPacienteRepository: firestore.NewMockPacienteRepository(),
+		err:                    errors.New("firestore unreachable"),
+	}
+	e := newEchoWithConfig(repo, serverConfig{
+		Addr:           ":8080",
+		BodyLimit:      defaultBodyLimit,
+		RateLimitRPS:   0.001,
+		RateLimitBurst: 1,
+		APIKey:         "clave-secreta-ready",
+		Logger:         newStructuredLogger(&logBuf),
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/ready", nil)
+	req.Header.Set(echo.HeaderXRequestID, "req-ready-503")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"not_ready"`)
+	assert.NotContains(t, rec.Body.String(), "firestore unreachable")
+
+	var logEntry map[string]any
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(logBuf.String())), &logEntry))
+	assert.Equal(t, "http_request", logEntry["msg"])
+	assert.Equal(t, "ERROR", logEntry["level"])
+	assert.Equal(t, "/ready", logEntry["path"])
+	assert.Equal(t, float64(http.StatusServiceUnavailable), logEntry["status"])
+	assert.Equal(t, "req-ready-503", logEntry["request_id"])
 }
 
 var _ io.ReadCloser = (*partialLimitReader)(nil)

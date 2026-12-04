@@ -1110,6 +1110,136 @@ func TestHealthCheckOK(t *testing.T) {
 	assert.Equal(t, "mock", resp["storage"])
 }
 
+type repoPingError struct {
+	*firestore.MockPacienteRepository
+	pingErr error
+}
+
+func (r *repoPingError) Ping(ctx context.Context) error {
+	return r.pingErr
+}
+
+// repoSoloInterfaz implementa PacienteRepository sin ReadinessChecker para verificar fallback a GetPage.
+type repoSoloInterfaz struct {
+	inner firestore.PacienteRepository
+}
+
+func (r *repoSoloInterfaz) Create(ctx context.Context, p models.Paciente) (*models.Paciente, error) {
+	return r.inner.Create(ctx, p)
+}
+func (r *repoSoloInterfaz) GetAll(ctx context.Context, limit, offset int) ([]models.Paciente, error) {
+	return r.inner.GetAll(ctx, limit, offset)
+}
+func (r *repoSoloInterfaz) GetPage(ctx context.Context, limit int, cursor string) ([]models.Paciente, string, error) {
+	return r.inner.GetPage(ctx, limit, cursor)
+}
+func (r *repoSoloInterfaz) GetByID(ctx context.Context, id string) (*models.Paciente, error) {
+	return r.inner.GetByID(ctx, id)
+}
+func (r *repoSoloInterfaz) Update(ctx context.Context, id string, p models.Paciente) (*models.Paciente, error) {
+	return r.inner.Update(ctx, id, p)
+}
+func (r *repoSoloInterfaz) Delete(ctx context.Context, id string) error {
+	return r.inner.Delete(ctx, id)
+}
+func (r *repoSoloInterfaz) Restore(ctx context.Context, id string) (*models.Paciente, error) {
+	return r.inner.Restore(ctx, id)
+}
+func (r *repoSoloInterfaz) GetInactivos(ctx context.Context) ([]models.Paciente, error) {
+	return r.inner.GetInactivos(ctx)
+}
+func (r *repoSoloInterfaz) AddControl(ctx context.Context, pacienteID string, control models.ControlClinico) (*models.ControlClinico, error) {
+	return r.inner.AddControl(ctx, pacienteID, control)
+}
+func (r *repoSoloInterfaz) GetControles(ctx context.Context, pacienteID string) ([]models.ControlClinico, error) {
+	return r.inner.GetControles(ctx, pacienteID)
+}
+func (r *repoSoloInterfaz) GetControlByID(ctx context.Context, pacienteID, controlID string) (*models.ControlClinico, error) {
+	return r.inner.GetControlByID(ctx, pacienteID, controlID)
+}
+func (r *repoSoloInterfaz) UpdateControl(ctx context.Context, pacienteID, controlID string, control models.ControlClinico) (*models.ControlClinico, error) {
+	return r.inner.UpdateControl(ctx, pacienteID, controlID, control)
+}
+func (r *repoSoloInterfaz) DeleteControl(ctx context.Context, pacienteID, controlID string) error {
+	return r.inner.DeleteControl(ctx, pacienteID, controlID)
+}
+
+func TestReadyCheckOKYErrores(t *testing.T) {
+	t.Run("GET /ready con mock responde 200 ready", func(t *testing.T) {
+		e := echo.New()
+		SetupRoutes(e, firestore.NewMockPacienteRepository())
+
+		req := httptest.NewRequest(http.MethodGet, "/ready", nil)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		var resp map[string]string
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, "ready", resp["status"])
+		assert.Equal(t, "mock", resp["storage"])
+	})
+
+	t.Run("GET /ready con fallo en ReadinessChecker responde 503 sin filtrar detalle interno", func(t *testing.T) {
+		e := echo.New()
+		SetupRoutes(e, &repoPingError{
+			MockPacienteRepository: firestore.NewMockPacienteRepository(),
+			pingErr:                errors.New("rpc internal://firestore-secret:443 failed"),
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/ready", nil)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		assert.NotContains(t, rec.Body.String(), "firestore-secret")
+		var resp map[string]string
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, "not_ready", resp["status"])
+		assert.Equal(t, "firestore", resp["storage"])
+		assert.Equal(t, "Almacenamiento no disponible", resp["error"])
+	})
+
+	t.Run("GET /ready usa fallback a GetPage cuando repo no implementa ReadinessChecker", func(t *testing.T) {
+		eOK := echo.New()
+		SetupRoutes(eOK, &repoSoloInterfaz{inner: firestore.NewMockPacienteRepository()})
+
+		reqOK := httptest.NewRequest(http.MethodGet, "/ready", nil)
+		recOK := httptest.NewRecorder()
+		eOK.ServeHTTP(recOK, reqOK)
+		assert.Equal(t, http.StatusOK, recOK.Code)
+
+		eFail := echo.New()
+		// repoErrorGetPage embebe MockPacienteRepository; al envolver en repoSoloInterfaz no implementa ReadinessChecker
+		SetupRoutes(eFail, &repoSoloInterfaz{
+			inner: &repoErrorGetPage{
+				MockPacienteRepository: firestore.NewMockPacienteRepository(),
+				err:                    errors.New("timeout interno"),
+			},
+		})
+		reqFail := httptest.NewRequest(http.MethodGet, "/ready", nil)
+		recFail := httptest.NewRecorder()
+		eFail.ServeHTTP(recFail, reqFail)
+		assert.Equal(t, http.StatusServiceUnavailable, recFail.Code)
+		assert.NotContains(t, recFail.Body.String(), "timeout interno")
+	})
+
+	t.Run("GET /ready con repositorio nil responde 503", func(t *testing.T) {
+		e := echo.New()
+		SetupRoutes(e, nil)
+
+		req := httptest.NewRequest(http.MethodGet, "/ready", nil)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		var resp map[string]string
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, "not_ready", resp["status"])
+		assert.Equal(t, "unknown", resp["storage"])
+	})
+}
+
 // TestCountPacientesOK verifica que GET /pacientes/count devuelve el total de pacientes.
 func TestCountPacientesOK(t *testing.T) {
 	e := newTestEcho()
