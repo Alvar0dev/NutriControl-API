@@ -66,6 +66,7 @@ S3: "Crea el archivo `odd/task/<feature>.md` para documentar la funcionalidad o 
 | T45 | S1 | inline | done | `71ad56f` fix: endurecer IPExtractor, tope de rate limit y comparación SHA-256 en API_KEY |
 | T46 | S1 | inline | done | `2918228` test: cubrir respuesta 500 de repositorio en GetPacientesPage |
 | T47 | S1 | inline | done | `da488dc` feat: agregar Retry-After en 429 y logging estructurado slog en main.go |
+| T48 | S1 | inline | done | `2908c31` feat: agregar endpoint GET /ready y sonda ReadinessChecker |
 
 ## Log
 
@@ -315,6 +316,16 @@ L51: [asistente] Verificada corrida CI `46864086014` (`v1.0.26`, `44d99c0`) en v
 L52: [usuario] "Guarda todo el proceso en la documentacion con todas las dificultades encontradas y el porque se ha construido asi, commitealo y pushealo. y plantea el estado y los todo para mañana continuar con el proyecto."
 L52: [asistente] Documentación consolidada con todas las dificultades y decisiones de diseño v1.0.27 (asimetría `KeyAuth` retornando `err` vs `RateLimiter` invocando `c.Error` que clasificaba `401` como `ERROR`, privacidad clínica/secretos con `LogURIPath` y sin tokens, inyección de `Logger` en `serverConfig`, y acotado `maxRetryAfterSeconds = 86400` para evitar `+Inf` en `1e-309`) en `docs/CHANGELOG.md`, `PROJECT_INDEX.md` (3.1, 5.4, 6, 6.29 y 6.30), `AGENTS.md`, `docs/arquitectura-y-defensa.md` (deuda #1 limpia), `plan.md`, `odd/task/estado-actual-proyecto.md` y `todo`.
 - Planteado el estado actual y los TODOs para mañana (Opción 1: readiness `/ready` contra Firestore o especificación OpenAPI 3; Opción 2: evolución a `JWT` si se suman usuarios/roles; Opción 3: cuotas distribuidas o índices compuestos en Firestore si crece la escala).
+
+L53: [usuario] "haz la opcion 1" → respuesta `ask_question`: `(Recomendado) Solo GET /ready (sonda real a Firestore/mock con timeout, 200/503 y exención pública como /health)`.
+L53: [asistente] Verificada corrida CI `47103824268` (`v1.0.27`, `c65bb18`) en verde (`49s` con `-race`) e implementada test-first la Opción 1 (`v1.0.28`, commit `2908c31`, `Risk: item 2 y item 3`, cero deps nuevas):
+- `pkg/firestore/`: agregada interfaz aditiva opcional `ReadinessChecker` (`Ping(ctx) error`), implementada en `PacienteFirestoreRepo` (`Select(DocumentID).Limit(1)`, `defer iter.Stop()`, `iterator.Done` -> `nil`) y `MockPacienteRepository` (`RLock`/`RUnlock` + `ctx.Err()`), con `TestMockPing` y `TestFirestoreRepoPing`.
+- `handlers/`: extraído `storageMode` compartido por `HealthCheck` y `ReadyCheck`; agregado `GET /ready` con `readyCheckTimeout = 2s` y fallback a `repo.GetPage(probeCtx, 1, "")`, respondiendo `200 ready` o `503 not_ready` genérico sin filtrar errores GCP (`TestReadyCheckOKYErrores`).
+- `main.go` y `main_test.go`: exención estricta de `OPTIONS` y `GET` sobre `/health` y `/ready` (`/` también en `KeyAuth`), endureciendo `POST /ready` (`429`/`401`) y cubriendo `TestNewEchoReadyCheck503YLogging` (`503` logueado como `ERROR` en `log/slog`). Suite verde (`142` tests top-level: `nutricontrol` `77.6%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`; `go vet ./...`, `go build ./...` y auditoría independiente read-only `PASS`).
+
+L54: [usuario] "Guarda todo el proceso en la documentacion con todas las dificultades encontradas y el porque se ha construido asi, commitealo y pushealo. y plantea el estado y los todo para mañana continuar con el proyecto."
+L54: [asistente] Documentación consolidada con todas las dificultades y decisiones de diseño v1.0.28 (interfaz aditiva `ReadinessChecker` vs alterar `PacienteRepository`, `Select(DocumentID).Limit(1)` + `defer iter.Stop()` + `iterator.Done` en Firestore, saneamiento de `503` y exención estricta a `GET /ready`) en `docs/CHANGELOG.md`, `PROJECT_INDEX.md` (3.1, 3.2, 4.1, 4.2, 6, 6.30 y 6.31), `AGENTS.md`, `docs/arquitectura-y-defensa.md`, `plan.md`, `odd/task/estado-actual-proyecto.md` y `todo`.
+- Planteado el estado actual y los TODOs para mañana (Opción 1: contrato estático `docs/openapi.yaml` para clientes externos; Opción 2: evolución a `JWT` si se suman usuarios/roles; Opción 3: cuotas distribuidas o índices compuestos en Firestore si crece la escala).
 
 
 

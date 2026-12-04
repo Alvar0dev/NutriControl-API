@@ -62,11 +62,11 @@ nutricontrol/
 
 ### 3.1 Arranque — `main.go`
 
-Lee env vars: `PORT` (default `:8080`), `BODY_LIMIT` (default `"1M"`), `CORS_ALLOWED_ORIGINS` (opcional, separado por comas; desactivado por defecto), `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` (opcionales; desactivado por defecto si `RATE_LIMIT_RPS` falta o es `<= 0`, acotados a `100000`), `API_KEY` (opcional; protege todas las rutas clínicas salvo `OPTIONS`, `GET /health` y `GET /` mediante comparación SHA-256), `TRUST_PROXY` (opcional `bool`, default `false`; usa `ExtractIPDirect` o `ExtractIPFromXFFHeader` tras proxies confiables), `NUTRICONTROL_USE_MOCK=true`, `GCP_PROJECT_ID=<id>`.
+Lee env vars: `PORT` (default `:8080`), `BODY_LIMIT` (default `"1M"`), `CORS_ALLOWED_ORIGINS` (opcional, separado por comas; desactivado por defecto), `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` (opcionales; desactivado por defecto si `RATE_LIMIT_RPS` falta o es `<= 0`, acotados a `100000`), `API_KEY` (opcional; protege todas las rutas clínicas salvo `OPTIONS`, `GET /health`, `GET /ready` y `GET /` mediante comparación SHA-256), `TRUST_PROXY` (opcional `bool`, default `false`; usa `ExtractIPDirect` o `ExtractIPFromXFFHeader` tras proxies confiables), `NUTRICONTROL_USE_MOCK=true`, `GCP_PROJECT_ID=<id>`.
 
 - Si mock → `firestore.NewMockPacienteRepository()`.
 - Si real → `firestore.NewPacienteFirestoreRepo(ctx, projectID)` (falla abiertamente si no hay credenciales GCP).
-- Construye Echo vía `loadServerConfig()` + `newEchoWithConfig(repo, cfg)` (`strictJSONSerializer{}`, `e.IPExtractor` según `TRUST_PROXY`, middlewares `RequestID` → `RequestLoggerWithConfig` (`log/slog` JSON sin query strings) → `RecoverWithConfig` → `CORSWithConfig` opcional → `RateLimiterWithConfig` opcional con `Retry-After` → `KeyAuthWithConfig` opcional → `BodyLimit`, `handlers.SetupRoutes(e, repo)` y `GET /`).
+- Construye Echo vía `loadServerConfig()` + `newEchoWithConfig(repo, cfg)` (`strictJSONSerializer{}`, `e.IPExtractor` según `TRUST_PROXY`, middlewares `RequestID` → `RequestLoggerWithConfig` (`log/slog` JSON sin query strings) → `RecoverWithConfig` → `CORSWithConfig` opcional → `RateLimiterWithConfig` opcional con `Retry-After` eximiendo `OPTIONS`/`GET /health`/`GET /ready` → `KeyAuthWithConfig` opcional eximiendo `OPTIONS`/`GET /health`/`GET /ready`/`GET /` → `BodyLimit`, `handlers.SetupRoutes(e, repo)` y `GET /`).
 - Arranca `*http.Server` (`newServerWithConfig`) con timeouts explícitos (`ReadHeaderTimeout: 5s`, `ReadTimeout: 15s`, `WriteTimeout: 15s`, `IdleTimeout: 60s`) y apagado ordenado (`runServer` / `serve`) ante `SIGINT`/`SIGTERM` con timeout de `10s`.
 
 ### 3.2 Rutas (contrato API)
@@ -74,6 +74,7 @@ Lee env vars: `PORT` (default `:8080`), `BODY_LIMIT` (default `"1M"`), `CORS_ALL
 | Método | Ruta | Handler | Repo método | Éxito |
 |--------|------|---------|-------------|-------|
 | GET | `/health` | HealthCheck | — (inspección de adaptador) | 200 OK `{"status": "ok", "storage": "mock"\|"firestore"}` |
+| GET | `/ready` | ReadyCheck | ReadinessChecker.Ping (o fallback GetPage) | 200 OK `{"status": "ready", ...}` / 503 `{"status": "not_ready", ...}` |
 | GET | `/pacientes` | GetPacientes | GetAll(ctx, limit, offset) | 200 OK `[Paciente]` |
 | GET | `/pacientes/page` | GetPacientesPage | GetPage(ctx, limit, cursor) | 200 OK `{"items": [Paciente], "next_cursor": "..."}` (`default 10`, `max 100`) / 400 |
 | POST | `/pacientes` | CreatePaciente | Create | 201 Created `Paciente` (el mock asigna `ID` si viene vacío) |
@@ -129,12 +130,16 @@ type PacienteRepository interface {
     UpdateControl(ctx context.Context, pacienteID, controlID string, control models.ControlClinico) (*models.ControlClinico, error)
     DeleteControl(ctx context.Context, pacienteID, controlID string) error
 }
+
+type ReadinessChecker interface {
+    Ping(ctx context.Context) error
+}
 ```
 
 ### 4.2 Adaptadores
 
-- **Firestore real** (`pkg/firestore/repo.go`): `PacienteFirestoreRepo` (`GetAll` filtra `DeletedAt == nil` antes de paginar; `GetPage` ordena por `DocumentID` ascendente en lotes `limit+1` con `StartAfter` sin índices compuestos; usa `Set` para `Delete`/`Restore`, subcolección `pacientes/{id}/controles`, soporta `FIRESTORE_EMULATOR_HOST` e inyección vía `NewPacienteFirestoreRepoWithClient`). Tests gRPC in-process en `pkg/firestore/repo_test.go`.
-- **Mock** (`pkg/firestore/mock.go`): `MockPacienteRepository`. Store en `[]models.Paciente` (seed `"paciente-001"` y `"paciente-002"`, `nextID: 100`) y `controles map[string][]models.ControlClinico`, protegido para concurrencia con `sync.RWMutex`, `getByIDLocked` y `clonarPaciente` (no persiste entre arranques).
+- **Firestore real** (`pkg/firestore/repo.go`): `PacienteFirestoreRepo` (`GetAll` filtra `DeletedAt == nil` antes de paginar; `GetPage` ordena por `DocumentID` ascendente en lotes `limit+1` con `StartAfter` sin índices compuestos; `Ping` valida conectividad ligera con `Select(DocumentID).Limit(1)` y `defer iter.Stop()`; usa `Set` para `Delete`/`Restore`, subcolección `pacientes/{id}/controles`, soporta `FIRESTORE_EMULATOR_HOST` e inyección vía `NewPacienteFirestoreRepoWithClient`). Tests gRPC in-process en `pkg/firestore/repo_test.go`.
+- **Mock** (`pkg/firestore/mock.go`): `MockPacienteRepository`. Store en `[]models.Paciente` (seed `"paciente-001"` y `"paciente-002"`, `nextID: 100`) y `controles map[string][]models.ControlClinico`, protegido para concurrencia con `sync.RWMutex`, `getByIDLocked`, `clonarPaciente` y `Ping` (no persiste entre arranques).
 
 ### 4.3 Modelo de dominio — `models/paciente.go`
 
@@ -207,9 +212,9 @@ go vet ./...                     # Verificación estándar
 
 | Área | Estado |
 |------|--------|
-| Código fuente | Servidor HTTP endurecido (`main.go`: `PORT`, `BODY_LIMIT`, `CORS_ALLOWED_ORIGINS`, `RATE_LIMIT_RPS`/`RATE_LIMIT_BURST` acotados a `100000` + `Retry-After` en `429`, `API_KEY` con `SHA-256`, `TRUST_PROXY`/`e.IPExtractor`, logging JSON `log/slog` vía `RequestLoggerWithConfig`/`RecoverWithConfig`, `strictJSONSerializer`, timeouts, `graceful shutdown`), CRUD completo de pacientes (`GET/POST/PUT/PATCH/DELETE` soft delete, `restore`, `inactivos`, `PatchPaciente` con validación estricta de tipos), paginación por cursor `StartAfter` (`GetPage` y `GET /pacientes/page`) y controles clínicos (`GET/POST /pacientes/:id/controles`, `GET /pacientes/:id/controles/ultimo`, `GET/PUT/PATCH/DELETE /pacientes/:id/controles/:controlId`, `resumen` con `?desde=&hasta=`, `export`), `GET /health`, IMC, reporte analítico, alta masiva, búsqueda con filtros/orden/paginación, `stats`, `count`, exportación CSV con `altura`, filtro por edad y validaciones clínicas. |
-| Tests | `go test -cover -count=1 ./...` verde (138 tests top-level: `nutricontrol` 77.9%, `handlers` 88.5%, `models` [no statements], `pkg/firestore` 90.4%). |
-| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` en `actions/checkout@v7` + `actions/setup-go@v7` (Node.js 24) con `go test -race -cover -count=1 ./...` en verde (runs `45597881616`, `45799288074`, `45982386942`, `46133299193`, `46442775688`, `46647487239` y `46864086014` en `26s` sin avisos Node 20). |
+| Código fuente | Servidor HTTP endurecido (`main.go`: `PORT`, `BODY_LIMIT`, `CORS_ALLOWED_ORIGINS`, `RATE_LIMIT_RPS`/`RATE_LIMIT_BURST` acotados a `100000` + `Retry-After` en `429`, `API_KEY` con `SHA-256`, `TRUST_PROXY`/`e.IPExtractor`, logging JSON `log/slog` vía `RequestLoggerWithConfig`/`RecoverWithConfig`, `strictJSONSerializer`, timeouts, `graceful shutdown`), CRUD completo de pacientes (`GET/POST/PUT/PATCH/DELETE` soft delete, `restore`, `inactivos`, `PatchPaciente` con validación estricta de tipos), paginación por cursor `StartAfter` (`GetPage` y `GET /pacientes/page`) y controles clínicos (`GET/POST /pacientes/:id/controles`, `GET /pacientes/:id/controles/ultimo`, `GET/PUT/PATCH/DELETE /pacientes/:id/controles/:controlId`, `resumen` con `?desde=&hasta=`, `export`), `GET /health`, `GET /ready` (sonda `ReadinessChecker.Ping` con timeout `2s`), IMC, reporte analítico, alta masiva, búsqueda con filtros/orden/paginación, `stats`, `count`, exportación CSV con `altura`, filtro por edad y validaciones clínicas. |
+| Tests | `go test -cover -count=1 ./...` verde (142 tests top-level: `nutricontrol` 77.6%, `handlers` 88.7%, `models` [no statements], `pkg/firestore` 90.7%). |
+| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` en `actions/checkout@v7` + `actions/setup-go@v7` (Node.js 24) con `go test -race -cover -count=1 ./...` en verde (runs `45597881616`, `45799288074`, `45982386942`, `46133299193`, `46442775688`, `46647487239`, `46864086014` y `47103824268` en `49s` sin avisos Node 20). |
 | Docs | `PROJECT_INDEX.md` consolidado. `odd/task/estado-actual-proyecto.md` vigente. |
 | Seguimiento ODD | `odd/task/estado-actual-proyecto.md` vigente. `feature-c4-search.md` y `feature-b-paginacion-firestore.md` archivados en `odd/tasks/archive/`. |
 | Ignorados | `*.exe`, `*.dll`, `.atl/` vía `.gitignore` (commit `3f78f12`). |
@@ -485,7 +490,19 @@ go vet ./...                     # Verificación estándar
   - Agregados `TestCalcRetryAfterSeconds` y `TestNewEchoStructuredLogging` y ampliado `TestNewEchoRateLimit` (`138` tests top-level en verde: `nutricontrol` `77.9%`, `handlers` `88.5%`, `models` `[no statements]`, `pkg/firestore` `90.4%`; auditoría independiente read-only `PASS`; CI `v1.0.26` run `46864086014` PASS en `26s` con `-race`).
   - Commits: `2918228` (`test: cubrir respuesta 500 de repositorio en GetPacientesPage`) y `da488dc` (`feat: agregar Retry-After en 429 y logging estructurado slog en main.go`).
 
-### 6.30 Dificultades acumuladas y decisiones de diseño
+### 6.30 Feature: Endpoint `GET /ready` (`ReadinessChecker`), exenciones HTTP y verificación CI `v1.0.27` (v1.0.28)
+
+- **Puerto y adaptadores (`pkg/firestore/paciente_repo.go`, `repo.go`, `mock.go`):**
+  - Interfaz aditiva `ReadinessChecker` (`Ping(ctx context.Context) error`) sin alterar `PacienteRepository`.
+  - `PacienteFirestoreRepo.Ping` (`Select(firestore.DocumentID).Limit(1)` + `defer iter.Stop()`, `iterator.Done` -> `nil`) y `MockPacienteRepository.Ping` (`RLock`/`RUnlock` + `ctx.Err()`).
+- **Endpoint HTTP y exenciones (`handlers/paciente.go`, `main.go`):**
+  - `storageMode` compartido por `HealthCheck` y `ReadyCheck`; `GET /ready` aplica `readyCheckTimeout = 2 * time.Second`, usa `ReadinessChecker.Ping` o fallback `repo.GetPage(probeCtx, 1, "")`, respondiendo `200` `{"status":"ready","storage":...}` o `503` genérico sin filtrar detalles GCP.
+  - `RateLimiterWithConfig.Skipper` y `KeyAuthWithConfig.Skipper` eximen únicamente `OPTIONS` y `GET` sobre `/health` y `/ready` (`/` en `KeyAuth`), manteniendo `POST /ready` bloqueado (`429`/`401`).
+- **Tests y verificación CI (`mock_test.go`, `repo_test.go`, `handlers/paciente_test.go`, `main_test.go`):**
+  - Agregados `TestMockPing`, `TestFirestoreRepoPing`, `TestReadyCheckOKYErrores` y `TestNewEchoReadyCheck503YLogging` (`142` tests top-level en verde: `nutricontrol` `77.6%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`; auditoría independiente read-only `PASS`; CI `v1.0.27` run `47103824268` PASS en `49s` con `-race`).
+  - Commit: `2908c31 feat: agregar endpoint GET /ready y sonda ReadinessChecker`.
+
+### 6.31 Dificultades acumuladas y decisiones de diseño
 
 1. **`c.Response().Body.Bytes()` no compila en Echo v4**: Echo v4 eliminó `.Body` de `*echo.Response`. En los tests se lee el cuerpo mediante `c.Response().Writer.(*httptest.ResponseRecorder).Body.Bytes()` (commit `b3754f1`).
 2. **Parámetros de ruta (`c.Param`) vacíos al invocar handlers directo en tests**: Echo v4 guarda `pnames` y `pvalues` en campos no exportados del contexto. Se creó el helper `setParam(c, key, value)` con `reflect` + `unsafe.Pointer` para inyectar parámetros en tests unitarios sin pasar por el router.
@@ -544,6 +561,8 @@ go vet ./...                     # Verificación estándar
 55. **Asimetría `KeyAuth` vs `RateLimiter` en `RequestLoggerWithConfig`**: `RateLimiter` llama a `c.Error` y retorna `nil` (`v.Error == nil`), mientras `KeyAuth` retorna el `*echo.HTTPError` de `ErrorHandler` (`v.Error != nil`), lo que en fase RED clasificaba rechazos `401` como `ERROR`; restringir `slog.LevelError` a `v.Status >= 500 || (v.Error != nil && v.Status < 400)` deja `401`/`429` en `WARN`.
 56. **Privacidad clínica y de secretos en `log/slog`**: usar `LogURIPath`/`c.Request().URL.Path` (omitiendo `LogURI` con query strings como `?nombre=...`), dejar `LogHeaders` en `nil` y no registrar `err.Error()` en `auth_unauthorized` evita fugar filtros clínicos ni tokens en logs, mientras `Logger *slog.Logger` en `serverConfig` permite tests aislados sin estado global.
 57. **Cálculo acotado de `Retry-After` entero en `429`**: `calcRetryAfterSeconds` aplica `math.Ceil(1.0/rps)` acotado a `maxRetryAfterSeconds = 86400` para evitar valores cero/decimales y overflows `+Inf` en `rps` subnormales (`1e-309`), preservando la cabecera en `GET 429` y `HEAD 429`.
+58. **Interfaz aditiva `ReadinessChecker` y sonda ligera `Ping`**: definir `Ping(ctx)` en `ReadinessChecker` en lugar de ampliar `PacienteRepository` evita romper stubs existentes (`repoErrorGetPage`), con fallback a `repo.GetPage(probeCtx, 1, "")`. En Firestore, `Select(firestore.DocumentID).Limit(1)` con `defer iter.Stop()` evita descargar campos completos o fugar streams gRPC y trata `iterator.Done` (colección vacía) como disponible.
+59. **Saneamiento `503` y exención estricta solo a `GET /ready`**: `ReadyCheck` oculta `err.Error()` tras `"Almacenamiento no disponible"` para no exponer endpoints ni credenciales en un endpoint público (registrando el `503` internamente en `log/slog`), mientras `RateLimiter`/`KeyAuth` eximen exclusivamente `OPTIONS` y `GET` de `/health` y `/ready` (rechazando `POST /ready` con `429`/`401`).
 
 ## 7. Convenciones de entrega
 

@@ -1,5 +1,31 @@
 # CHANGELOG.md
 
+## Versión 1.0.28 - 2026-12-04
+
+### Endpoint `GET /ready` (`ReadinessChecker`), exenciones HTTP estrictas y verificación CI `v1.0.27`
+
+- **Puerto y adaptadores (`pkg/firestore/paciente_repo.go`, `repo.go`, `mock.go`)**:
+  - Definida la interfaz aditiva opcional `ReadinessChecker` (`Ping(ctx context.Context) error`) manteniendo intactos los 13 métodos de `PacienteRepository`.
+  - `PacienteFirestoreRepo.Ping`: valida receptor/colección `nil`, verifica `ctx.Err()` de inicio y ejecuta `r.col.Select(firestore.DocumentID).Limit(1).Documents(ctx)` con `defer iter.Stop()`, considerando `iterator.Done` (colección vacía) como disponible y propagando errores reales de red/credenciales.
+  - `MockPacienteRepository.Ping`: valida receptor `nil`, adquiere `m.mu.RLock()` / `defer m.mu.RUnlock()` y respeta `ctx.Err()`.
+- **Handler HTTP (`handlers/paciente.go`)**:
+  - Extraído el helper compartido `storageMode` (`"unknown"` / `"mock"` / `"firestore"`) para evitar duplicación entre `HealthCheck` y `ReadyCheck`.
+  - Agregado `ReadyCheck` (`GET /ready`, registrado en `SetupRoutes` tras `/health`) con `readyCheckTimeout = 2 * time.Second`: invoca `ReadinessChecker.Ping(probeCtx)` o fallback `repo.GetPage(probeCtx, 1, "")`, respondiendo `200 OK` `{"status":"ready","storage":...}` o `503 Service Unavailable` `{"status":"not_ready","storage":...,"error":...}` sin exponer detalles internos GCP.
+- **Seguridad y observabilidad en `main.go`**:
+  - `RateLimiterWithConfig.Skipper` y `KeyAuthWithConfig.Skipper` eximen únicamente `OPTIONS` y peticiones `GET` a `/health` y `/ready` (`/` también en `KeyAuth`), endureciendo además `/health` en el rate limiter para exigir `GET` (`POST /ready` y `/pacientes*` permanecen bloqueados con `429`/`401`); respuestas `503` se registran a nivel `ERROR` vía `log/slog`.
+- **Tests y verificación CI (`mock_test.go`, `repo_test.go`, `handlers/paciente_test.go`, `main_test.go`)**:
+  - Nuevos tests: `TestMockPing`, `TestFirestoreRepoPing`, `TestReadyCheckOKYErrores` (con `repoPingError`, `repoSoloInterfaz` y `nil` repo) y `TestNewEchoReadyCheck503YLogging`, más ampliaciones en `TestNewEchoRateLimit` y `TestNewEchoAPIKeyAuth` (`POST /ready` `429`/`401`).
+  - Suite completa en verde (`142` tests top-level: `nutricontrol` `77.6%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`; `go vet ./...` y `go build ./...` OK; auditoría independiente read-only `PASS`).
+  - Confirmada vía `gh run list` la corrida en verde de CI `v1.0.27` (`c65bb18`, run `47103824268`, `49s` en `ubuntu-latest` con Go `1.26.1` y `-race -cover`).
+- Commit: `2908c31` (`feat: agregar endpoint GET /ready y sonda ReadinessChecker`).
+
+**Dificultades encontradas y por qué se construyó así:**
+
+1. **Interfaz opcional `ReadinessChecker` frente a ampliar `PacienteRepository`.** Agregar `Ping` directamente a `PacienteRepository` habría roto compatibilidad con stubs existentes en tests (`repoErrorGetPage`) y cualquier implementación futura mínima; definir `ReadinessChecker` de forma aditiva con fallback `repo.GetPage(probeCtx, 1, "")` conserva la compatibilidad binaria y funcional al 100%.
+2. **Lectura mínima segura en `PacienteFirestoreRepo.Ping` (`Select(DocumentID).Limit(1)` + `defer iter.Stop()`).** En Firestore, consultar `Limit(1).Documents(ctx)` sin `Select(DocumentID)` descargaría campos completos de documentos (como `Notas`) y detener la iteración tras el primer documento sin `defer iter.Stop()` dejaría abierto el stream gRPC; además, `iterator.Done` indica colección vacía sana (no indisponibilidad).
+3. **Saneamiento de errores en `503 Service Unavailable` y protección de `POST /ready`.** Devolver `err.Error()` directamente en `/ready` público podría filtrar nombres de proyecto GCP, endpoints gRPC o rutas de credenciales; `ReadyCheck` devuelve mensajes genéricos estáticos mientras `newRequestLoggerMiddleware` registra el `503` con `ERROR` interno en `log/slog`. En `main.go`, exigir `c.Request().Method == http.MethodGet` en ambos `Skipper` evita que un atacante use `POST /ready` (o `POST /health`) para esquivar el rate limiter.
+
+---
 ## Versión 1.0.27 - 2026-12-03
 
 ### Cobertura `500` en `GetPacientesPage`, cabecera `Retry-After` en `429` y logging estructurado (`log/slog`)
