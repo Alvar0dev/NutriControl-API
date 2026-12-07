@@ -45,6 +45,7 @@ nutricontrol/
 ├── docs/
 │   ├── constitution.md            # Principios innegociables (hexagonal, testing, minimalismo).
 │   ├── CHANGELOG.md               # Historia de cambios contractuales.
+│   ├── openapi.yaml               # Contrato estático OpenAPI 3.0.3 (30 operaciones, cero deps).
 │   ├── arquitectura-y-defensa.md  # Decisiones de arquitectura y guía Q&A de defensa técnica.
 │   └── organizacion-documentacion.md  # Mapa de esta documentación y porqué.
 └── odd/
@@ -105,6 +106,7 @@ Lee env vars: `PORT` (default `:8080`), `BODY_LIMIT` (default `"1M"`), `CORS_ALL
 | GET | `/` | (inline echo) | — | 200 "API NutriControl Operativa" |
 
 - `{id}` proviene de `c.Param("id")`.
+- Contrato formal OpenAPI `3.0.3` disponible para clientes e integraciones externas en `docs/openapi.yaml` (`22` paths, `30` operaciones, `BearerAuth` / `ApiKeyHeader`).
 - Validaciones: `nombre` requerido; `edad` entre 1 y 120; `peso` mayor que 0 y menor o igual a 500; `porcentaje_grasa` entre 0 y 100; `altura` (opcional) entre 0.30 y 2.50 metros si se envía. 400 con `{"error": "..."}` si falta o es inválido.
 - El nombre se normaliza antes de guardar: se eliminan espacios sobrantes y se capitaliza la primera letra de cada palabra (`"  juan perez  "` → `"Juan Perez"`). El nombre compuesto solo por espacios se rechaza con 400 (tanto en `POST`/`PUT` como en `PATCH`).
 
@@ -214,8 +216,8 @@ go vet ./...                     # Verificación estándar
 |------|--------|
 | Código fuente | Servidor HTTP endurecido (`main.go`: `PORT`, `BODY_LIMIT`, `CORS_ALLOWED_ORIGINS`, `RATE_LIMIT_RPS`/`RATE_LIMIT_BURST` acotados a `100000` + `Retry-After` en `429`, `API_KEY` con `SHA-256`, `TRUST_PROXY`/`e.IPExtractor`, logging JSON `log/slog` vía `RequestLoggerWithConfig`/`RecoverWithConfig`, `strictJSONSerializer`, timeouts, `graceful shutdown`), CRUD completo de pacientes (`GET/POST/PUT/PATCH/DELETE` soft delete, `restore`, `inactivos`, `PatchPaciente` con validación estricta de tipos), paginación por cursor `StartAfter` (`GetPage` y `GET /pacientes/page`) y controles clínicos (`GET/POST /pacientes/:id/controles`, `GET /pacientes/:id/controles/ultimo`, `GET/PUT/PATCH/DELETE /pacientes/:id/controles/:controlId`, `resumen` con `?desde=&hasta=`, `export`), `GET /health`, `GET /ready` (sonda `ReadinessChecker.Ping` con timeout `2s`), IMC, reporte analítico, alta masiva, búsqueda con filtros/orden/paginación, `stats`, `count`, exportación CSV con `altura`, filtro por edad y validaciones clínicas. |
 | Tests | `go test -cover -count=1 ./...` verde (142 tests top-level: `nutricontrol` 77.6%, `handlers` 88.7%, `models` [no statements], `pkg/firestore` 90.7%). |
-| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` en `actions/checkout@v7` + `actions/setup-go@v7` (Node.js 24) con `go test -race -cover -count=1 ./...` en verde (runs `45597881616`, `45799288074`, `45982386942`, `46133299193`, `46442775688`, `46647487239`, `46864086014` y `47103824268` en `49s` sin avisos Node 20). |
-| Docs | `PROJECT_INDEX.md` consolidado. `odd/task/estado-actual-proyecto.md` vigente. |
+| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` en `actions/checkout@v7` + `actions/setup-go@v7` (Node.js 24) con `go test -race -cover -count=1 ./...` en verde (runs `45597881616`, `45799288074`, `45982386942`, `46133299193`, `46442775688`, `46647487239`, `46864086014`, `47103824268` y `47329739598` en `1m1s` sin avisos Node 20). |
+| Docs | `PROJECT_INDEX.md` consolidado. Contrato estático OpenAPI `3.0.3` en `docs/openapi.yaml`. `odd/task/estado-actual-proyecto.md` vigente. |
 | Seguimiento ODD | `odd/task/estado-actual-proyecto.md` vigente. `feature-c4-search.md` y `feature-b-paginacion-firestore.md` archivados en `odd/tasks/archive/`. |
 | Ignorados | `*.exe`, `*.dll`, `.atl/` vía `.gitignore` (commit `3f78f12`). |
 
@@ -502,7 +504,17 @@ go vet ./...                     # Verificación estándar
   - Agregados `TestMockPing`, `TestFirestoreRepoPing`, `TestReadyCheckOKYErrores` y `TestNewEchoReadyCheck503YLogging` (`142` tests top-level en verde: `nutricontrol` `77.6%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`; auditoría independiente read-only `PASS`; CI `v1.0.27` run `47103824268` PASS en `49s` con `-race`).
   - Commit: `2908c31 feat: agregar endpoint GET /ready y sonda ReadinessChecker`.
 
-### 6.31 Dificultades acumuladas y decisiones de diseño
+### 6.31 Feature: Contrato estático OpenAPI 3.0.3 (`docs/openapi.yaml`) y verificación CI `v1.0.28` (v1.0.29)
+
+- **Contrato externo sin dependencias nuevas (`docs/openapi.yaml`, `1530` líneas)**:
+  - Documentadas las **30 operaciones HTTP** sobre **22 paths únicos** registrados en `main.go` (`GET /`) y `handlers.SetupRoutes`, agrupadas en `Sistema`, `Pacientes`, `Analítica` y `Controles Clínicos`.
+  - Modelados `BearerAuth` / `ApiKeyHeader` (`API_KEY` opt-in), exenciones `security: []` (`GET /`, `/health`, `/ready`), `Retry-After` en `429` (incluido `GET /`), `413` (`EchoMessageError`), `ErrorResponse`, parámetros reutilizables (`sort` con `altura`, `desde`/`hasta`, `cursor`, `limit`/`offset`) y todos los esquemas de respuesta/entrada (`Paciente`, `PacienteInput`, `PacientePatchInput`, `ControlClinico`, `ControlClinicoInput`, `ControlClinicoPatchInput`, `ResumenControles`, `RespuestaIMC`, `RespuestaReporte`, `RespuestaPaginadaPacientes`, `StatsResponse`, `CountResponse`, `HealthResponse`, `ReadyResponse`, `NotReadyResponse`).
+- **Validación y CI (`validate_openapi`, `go test`, GitHub Actions)**:
+  - Validado sintaxis YAML y estructura/paridad en scratch con `go.yaml.in/yaml/v3`: `paths=22`, `operations=30`, `code_routes=30`, `unique_operationIds=30`, `unresolved_refs=0`.
+  - Suite completa sin cambios en código Go (`go test -cover -count=1 ./...` verde con `142` tests top-level: `77.6%` / `88.7%` / `[no statements]` / `90.7%`; `go vet ./...` y `go build ./...` OK; CI `v1.0.28` run `47329739598` PASS en `1m1s` con `-race`).
+  - Commit: `1d26bf6 docs: agregar contrato estático OpenAPI 3.0.3 en docs/openapi.yaml`.
+
+### 6.32 Dificultades acumuladas y decisiones de diseño
 
 1. **`c.Response().Body.Bytes()` no compila en Echo v4**: Echo v4 eliminó `.Body` de `*echo.Response`. En los tests se lee el cuerpo mediante `c.Response().Writer.(*httptest.ResponseRecorder).Body.Bytes()` (commit `b3754f1`).
 2. **Parámetros de ruta (`c.Param`) vacíos al invocar handlers directo en tests**: Echo v4 guarda `pnames` y `pvalues` en campos no exportados del contexto. Se creó el helper `setParam(c, key, value)` con `reflect` + `unsafe.Pointer` para inyectar parámetros en tests unitarios sin pasar por el router.
@@ -563,6 +575,10 @@ go vet ./...                     # Verificación estándar
 57. **Cálculo acotado de `Retry-After` entero en `429`**: `calcRetryAfterSeconds` aplica `math.Ceil(1.0/rps)` acotado a `maxRetryAfterSeconds = 86400` para evitar valores cero/decimales y overflows `+Inf` en `rps` subnormales (`1e-309`), preservando la cabecera en `GET 429` y `HEAD 429`.
 58. **Interfaz aditiva `ReadinessChecker` y sonda ligera `Ping`**: definir `Ping(ctx)` en `ReadinessChecker` en lugar de ampliar `PacienteRepository` evita romper stubs existentes (`repoErrorGetPage`), con fallback a `repo.GetPage(probeCtx, 1, "")`. En Firestore, `Select(firestore.DocumentID).Limit(1)` con `defer iter.Stop()` evita descargar campos completos o fugar streams gRPC y trata `iterator.Done` (colección vacía) como disponible.
 59. **Saneamiento `503` y exención estricta solo a `GET /ready`**: `ReadyCheck` oculta `err.Error()` tras `"Almacenamiento no disponible"` para no exponer endpoints ni credenciales en un endpoint público (registrando el `503` internamente en `log/slog`), mientras `RateLimiter`/`KeyAuth` eximen exclusivamente `OPTIONS` y `GET` de `/health` y `/ready` (rechazando `POST /ready` con `429`/`401`).
+60. **OpenAPI `3.0.3` estático sin librerías de generación en runtime**: redactar `docs/openapi.yaml` manualmente evita agregar `swaggo`/`kin-openapi` a `go.mod` o anotaciones intrusivas en `handlers/`, manteniendo `3.0.3` por compatibilidad máxima en Swagger UI, Redoc, Postman y codegen (`exclusiveMinimum: true` booleano).
+61. **Detección de escalar YAML sin comillas con `: ` (línea 692)**: validar en scratch con `go.yaml.in/yaml/v3` (ante ausencia de `PyYAML` en Python `3.15.2`) detectó un escalar plain con `` `total_controles: 0` `` interpretado como mapping key; se entrecomilló y se auditó el resto del YAML (`0` errores).
+62. **Modelado exacto de errores duales y asimetrías de middlewares**: `BodyLimit` (`413`) retorna `{"message": "Request Entity Too Large"}` vía Echo estándar frente a `{"error": "..."}` (`ErrorResponse`), `GET /` está exento de `API_KEY` pero no de `RateLimiter` (`429` posible), `ordenarPacientes` incluye `altura`, y `PatchPaciente` rechaza `altura: 0` o `null`.
+63. **Paridad automatizada 1:1 router↔OpenAPI sin tocar `go.mod`**: el validador scratch normalizó las rutas `:param`/{param} de `SetupRoutes` + `main.go` confirmando cobertura exacta de las `30` operaciones (`22` paths, `0` `$ref` rotos y `0` `operationId` duplicados).
 
 ## 7. Convenciones de entrega
 

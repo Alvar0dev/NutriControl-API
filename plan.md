@@ -1,6 +1,6 @@
 # Plan de Continuación — NutriControl API
 
-Hoja de ruta operativa para retomar las siguientes sesiones sin reprocesar análisis ni arquitectura. Parte del estado posterior a **v1.0.28** (endpoint `GET /ready` y sonda `ReadinessChecker.Ping` en commit `2908c31`, CI v1.0.27 run `47103824268` PASS `49s` con `-race`) tras añadir readiness probe real contra Firestore/mock.
+Hoja de ruta operativa para retomar las siguientes sesiones sin reprocesar análisis ni arquitectura. Parte del estado posterior a **v1.0.29** (contrato estático OpenAPI `3.0.3` en `docs/openapi.yaml` en commit `1d26bf6`, CI v1.0.28 run `47329739598` PASS `1m1s` con `-race`) tras documentar integralmente la API sin añadir dependencias de runtime.
 
 ---
 
@@ -13,7 +13,8 @@ Hoja de ruta operativa para retomar las siguientes sesiones sin reprocesar anál
 | **Completada (`b5b6d02`)** | **Concurrencia en `MockPacienteRepository`** (`sync.RWMutex` en `pkg/firestore/mock.go`) | `Risk: item 4` (concurrencia) — auditoría `PASS` | Protege los 13 métodos + `Ping` con `RLock`/`Lock`, `getByIDLocked` (sin deadlocks), `clonarPaciente` (`DeletedAt`) y `TestMockConcurrencia` (`pkg/firestore` `90.7%`, confirmado con `-race` en CI `46647487239`). |
 | **Completada (`71ad56f`, `da488dc`)** | **Hardening fino + observabilidad HTTP en `main.go`** (`TRUST_PROXY`/`e.IPExtractor`, clamping `100000`, `SHA-256`, `Retry-After` en `429` y `log/slog`) | `Risk: item 2` (seguridad/observabilidad) — auditoría `PASS` | Cero dependencias nuevas. `ExtractIPDirect()` por defecto y `ExtractIPFromXFFHeader(...)` con `TRUST_PROXY=true`; `Retry-After` entero (`calcRetryAfterSeconds`), logging JSON `log/slog` sin query strings ni tokens (`nutricontrol` `77.6%`). |
 | **Completada (`2908c31`)** | **Endpoint `GET /ready` (`ReadinessChecker.Ping`)** | `Risk: item 2 y item 3` — auditoría `PASS` | Sonda real a Firestore (`Select(DocumentID).Limit(1)`, `defer iter.Stop()`) o mock con timeout `2s`; `200 ready` / `503 not_ready` sin fugas; exención estricta solo a `GET /ready` (y `/health`). |
-| **Día siguiente (1.º, opcional)** | **Contrato OpenAPI 3 estático (`docs/openapi.yaml`)** | `Risk: none` | Cero dependencias nuevas; documentar todos los endpoints, esquemas (`Paciente`, `ControlClinico`, `ResumenControles`, `RespuestaIMC`, `RespuestaReporte`, `RespuestaPaginadaPacientes`), errores y auth `Bearer` / `X-API-Key` para integraciones externas. |
+| **Completada (`1d26bf6`)** | **Contrato OpenAPI 3 estático (`docs/openapi.yaml`)** | `Risk: none` | Cero dependencias nuevas; `1530` líneas en OpenAPI `3.0.3`, `30` operaciones sobre `22` paths, `BearerAuth`/`ApiKeyHeader`, errores duales (`ErrorResponse` y `EchoMessageError`) y paridad verificada en scratch con `go.yaml.in/yaml/v3`. |
+| **Día siguiente (1.º, opcional)** | **Test/check automático de paridad `docs/openapi.yaml` ↔ router en Go / CI** | `Risk: item 6` o `none` | Evitar deriva futura entre `SetupRoutes`/`main.go` y `docs/openapi.yaml`: test unitario Go que parsee `docs/openapi.yaml` (promoviendo `go.yaml.in/yaml/v3` ya presente en `go.mod` como indirecto o parser ligero) y verifique 1:1 paths, métodos, `$ref` y `operationId` en cada corrida de `go test` / CI. |
 | **Opcional (2.º)** | **Evolución a `JWT` (`golang-jwt/jwt/v5`)** | `Risk: item 2` y `item 5` → verificador read-only | Solo si entran múltiples usuarios o roles (`sub`/`role`/`exp`, `HS256` vs `RS256`/JWKS, convivencia opcional con `API_KEY`). |
 | **Opcional (3.º)** | **Cuotas distribuidas o índices compuestos en Firestore** | `Risk: item 5` o `item 1` | Redis/Cloud Armor para rate limit multi-réplica, o índices compuestos si el volumen de `SearchPacientes` supera la escala en memoria. |
 
@@ -39,7 +40,14 @@ IPExtractor (ExtractIPDirect | ExtractIPFromXFFHeader si TRUST_PROXY=true) → R
 
 ---
 
-## 4. Cómo reflejar cada cierre en la documentación (Checklist ODD)
+## 4. Receta C — Contrato estático OpenAPI 3.0.3 (`✅ completada en 1d26bf6`)
+
+- **Implementado (`v1.0.29` `1d26bf6`):** archivo `docs/openapi.yaml` (`OpenAPI 3.0.3`, `1530` líneas, cero deps nuevas) con `22` paths y `30` operaciones cubriendo `main.go` (`GET /`) y `handlers.SetupRoutes`, `BearerAuth` + `ApiKeyHeader`, `security: []` público en `GET /`, `/health`, `/ready`, `Retry-After` en `429` (incluido `GET /`), `EchoMessageError` para `413` y todos los esquemas de pacientes, analítica y controles clínicos.
+- **Pendiente opcional futuro (Opción 1 siguiente):** automatizar un test/check de paridad `docs/openapi.yaml` ↔ `newEchoWithConfig`/`e.Routes()` dentro de `go test ./...` / CI para detectar de forma continua rutas añadidas o modificadas sin actualizar el YAML.
+
+---
+
+## 5. Cómo reflejar cada cierre en la documentación (Checklist ODD)
 
 Siguiendo `docs/organizacion-documentacion.md`, **primero commitear las unidades de código** (para capturar hashes y cobertura reales), verificar, y luego hacer **un único commit `docs:`**:
 
@@ -47,8 +55,8 @@ Siguiendo `docs/organizacion-documentacion.md`, **primero commitear las unidades
   - `go mod tidy` (si cambió `go.mod`), `go vet ./...`, `go build ./...`, `go test -cover -count=1 ./...`.
   - Si el cambio toca seguridad (`item 2`), contratos públicos (`item 3`), concurrencia (`item 4`) o entrega/deps (`item 5`): ejecutar subagente auditor read-only (`research`) y aislar su commit.
   - Recordar que `go test -race` no corre en Windows local sin `gcc`; validar en CI (`ubuntu-latest`) tras el push.
-- [ ] **`docs/CHANGELOG.md`:** nueva sección de versión (`v1.0.29+`) con features, hashes exactos, cobertura/tests y bloque **"Dificultades encontradas y por qué se construyó así"**.
-- [ ] **`PROJECT_INDEX.md`:** actualizar árbol (si aplica), §3.1/§3.2/§4.1 según corresponda, tabla §5.4 de variables de entorno, tabla §6 de estado, agregar subsección `§6.xx` de feature, desplazar/renumerar `### Dificultades acumuladas y decisiones de diseño` (actualmente `§6.31`) y añadir los nuevos aprendizajes.
+- [ ] **`docs/CHANGELOG.md`:** nueva sección de versión (`v1.0.30+`) con features, hashes exactos, cobertura/tests y bloque **"Dificultades encontradas y por qué se construyó así"**.
+- [ ] **`PROJECT_INDEX.md`:** actualizar árbol (si aplica), §3.1/§3.2/§4.1 según corresponda, tabla §5.4 de variables de entorno, tabla §6 de estado, agregar subsección `§6.xx` de feature, desplazar/renumerar `### Dificultades acumuladas y decisiones de diseño` (actualmente `§6.32`) y añadir los nuevos aprendizajes.
 - [ ] **`AGENTS.md`:** resumen operativo corto en `Current Architecture` (sin duplicar el detalle del changelog).
 - [ ] **`docs/arquitectura-y-defensa.md`:** actualizar conteo total de tests, sección 4 (evolución), sección 5 (Q&A afectada) y **limpiar §6 Deuda técnica** retirando lo resuelto.
 - [ ] **`odd/task/estado-actual-proyecto.md`:** añadir filas `Txx` con hashes en `## Tasks` y entradas `Lxx` en `## Log`.

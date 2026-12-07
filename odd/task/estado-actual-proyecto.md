@@ -67,6 +67,7 @@ S3: "Crea el archivo `odd/task/<feature>.md` para documentar la funcionalidad o 
 | T46 | S1 | inline | done | `2918228` test: cubrir respuesta 500 de repositorio en GetPacientesPage |
 | T47 | S1 | inline | done | `da488dc` feat: agregar Retry-After en 429 y logging estructurado slog en main.go |
 | T48 | S1 | inline | done | `2908c31` feat: agregar endpoint GET /ready y sonda ReadinessChecker |
+| T49 | S1 | inline | done | `1d26bf6` docs: agregar contrato estático OpenAPI 3.0.3 en docs/openapi.yaml |
 
 ## Log
 
@@ -326,6 +327,15 @@ L53: [asistente] Verificada corrida CI `47103824268` (`v1.0.27`, `c65bb18`) en v
 L54: [usuario] "Guarda todo el proceso en la documentacion con todas las dificultades encontradas y el porque se ha construido asi, commitealo y pushealo. y plantea el estado y los todo para mañana continuar con el proyecto."
 L54: [asistente] Documentación consolidada con todas las dificultades y decisiones de diseño v1.0.28 (interfaz aditiva `ReadinessChecker` vs alterar `PacienteRepository`, `Select(DocumentID).Limit(1)` + `defer iter.Stop()` + `iterator.Done` en Firestore, saneamiento de `503` y exención estricta a `GET /ready`) en `docs/CHANGELOG.md`, `PROJECT_INDEX.md` (3.1, 3.2, 4.1, 4.2, 6, 6.30 y 6.31), `AGENTS.md`, `docs/arquitectura-y-defensa.md`, `plan.md`, `odd/task/estado-actual-proyecto.md` y `todo`.
 - Planteado el estado actual y los TODOs para mañana (Opción 1: contrato estático `docs/openapi.yaml` para clientes externos; Opción 2: evolución a `JWT` si se suman usuarios/roles; Opción 3: cuotas distribuidas o índices compuestos en Firestore si crece la escala).
+
+L55: [usuario] "haz opcion 1"
+L55: [asistente] Verificada corrida CI `47329739598` (`v1.0.28`, `3a7cb50`) en verde (`1m1s` con `-race -cover`) e implementada la Opción 1 (`v1.0.29`, commit `1d26bf6`, `Risk: none`, cero dependencias nuevas):
+- `docs/openapi.yaml` (`1530` líneas, OpenAPI `3.0.3`): contrato completo con las `30` operaciones sobre `22` paths entre `main.go` (`GET /`) y `handlers.SetupRoutes`, tags (`Sistema`, `Pacientes`, `Analítica`, `Controles Clínicos`), autenticación opt-in (`BearerAuth` + `ApiKeyHeader`) y exenciones reales (`security: []` en `GET /`, `/health`, `/ready`, con `429` + `Retry-After` aplicable en `GET /`), errores duales (`ErrorResponse` `{"error": ...}` y `EchoMessageError` `{"message": ...}` para `413` BodyLimit), parámetros reutilizables (`sort` incluyendo `altura`, `desde`/`hasta`, `cursor`, `limit`/`offset`), CSV RFC 4180 y esquemas de pacientes, analítica y controles clínicos.
+- Validación estricta en scratch con `go.yaml.in/yaml/v3` (tras corregir escalar plain con `: ` en línea 692): `paths=22`, `operations=30`, `code_routes=30`, `unique_operationIds=30`, `unresolved_refs=0`. Suite completa en verde (`142` tests top-level: `nutricontrol` `77.6%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`; `go vet ./...` y `go build ./...` OK).
+
+L56: [usuario] "Guarda todo el proceso en la documentacion con todas las dificultades encontradas y el porque se ha construido asi, commitealo y pushealo. y plantea el estado y los todo para mañana continuar con el proyecto."
+L56: [asistente] Documentación consolidada con todas las dificultades y decisiones de diseño v1.0.29 (contrato estático OpenAPI `3.0.3` vs codegen en runtime, detección YAML de escalar con `: ` en línea 692, modelado de `413` `EchoMessageError` vs `ErrorResponse` y asimetría `KeyAuth` vs `RateLimiter` en `GET /`, y validador scratch 1:1 router↔contrato) en `docs/CHANGELOG.md`, `PROJECT_INDEX.md` (2, 3.2, 6, 6.31 y 6.32), `AGENTS.md`, `docs/arquitectura-y-defensa.md`, `plan.md`, `odd/task/estado-actual-proyecto.md` y `todo`.
+- Planteado el estado actual y los TODOs para mañana (Opción 1: test/check automatizado de paridad `docs/openapi.yaml`↔router en Go o CI sin nuevas deps externas; Opción 2: evolución a `JWT` si se suman usuarios/roles; Opción 3: cuotas distribuidas Redis/Cloud Armor o índices compuestos en Firestore para `SearchPacientes`).
 
 
 

@@ -1,5 +1,27 @@
 # CHANGELOG.md
 
+## Versión 1.0.29 - 2026-12-07
+
+### Contrato estático OpenAPI 3.0.3 (`docs/openapi.yaml`) y verificación CI `v1.0.28`
+
+- **Especificación OpenAPI estática (`docs/openapi.yaml`, `1530` líneas, cero dependencias nuevas)**:
+  - Modelado completo bajo **OpenAPI `3.0.3`** en español profesional neutro, agrupado en 4 tags (`Sistema`, `Pacientes`, `Analítica`, `Controles Clínicos`), cubriendo las **30 operaciones HTTP** sobre **22 paths únicos** registrados entre `main.go` (`GET /`) y `handlers.SetupRoutes` (incluyendo el alias `GET /pacientes/imc/{id}` junto a `GET /pacientes/{id}/imc` y las descargas CSV `RFC 4180` de `/pacientes/export` y `/pacientes/{id}/controles/export`).
+  - **Seguridad y límites HTTP fieles a `main.go`**: declarados `BearerAuth` (`Authorization: Bearer <API_KEY>`) y `ApiKeyHeader` (`X-API-Key`) como autenticación opcional activada por `API_KEY`, con `security: []` en `GET /`, `GET /health` y `GET /ready`; además, se modeló `429 Too Many Requests` (con cabecera `Retry-After`) también en `GET /` cuando `RATE_LIMIT_RPS` está activo, ya que `RateLimiterWithConfig.Skipper` exime solo `OPTIONS`, `GET /health` y `GET /ready`.
+  - **Esquemas de dominio, entrada parcial y errores duales**: definidos `Paciente`, `PacienteInput`, `PacientePatchInput`, `ControlClinico`, `ControlClinicoInput`, `ControlClinicoPatchInput`, `ResumenControles`, `RespuestaIMC`, `RespuestaReporte`, `GruposEtarios`, `ClasificacionIMCPoblacion`, `PromediosReporte`, `RespuestaPaginadaPacientes`, `StatsResponse`, `CountResponse`, `HealthResponse`, `ReadyResponse`, `NotReadyResponse`, `ErrorResponse` (`{"error": "..."}`) y `EchoMessageError` (`{"message": "Request Entity Too Large"}` para `413` de `BODY_LIMIT`), junto con parámetros reutilizables (`sort` con `nombre|edad|peso|porcentaje_grasa|altura`, `desde`/`hasta`, `cursor`, `limit`/`offset`).
+- **Validación y verificación CI**:
+  - Validación estricta mediante parser YAML `go.yaml.in/yaml/v3` en script scratch fuera del repo (`paths=22`, `operations=30`, `code_routes=30`, `unique_operationIds=30`, `unresolved_refs=0`, verificación de `exclusiveMinimum` booleano OpenAPI 3.0.3 y declaración de todos los parámetros `{param}`).
+  - Suite completa sin cambios en código Go ni `go.mod`: `go test -cover -count=1 ./...` en verde (`142` tests top-level: `nutricontrol` `77.6%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`; `go vet ./...` y `go build ./...` OK).
+  - Confirmada vía `gh run list` la corrida en verde de CI `v1.0.28` (`3a7cb50`, run `47329739598`, `1m1s` en `ubuntu-latest` con Go `1.26.1` y `-race -cover`).
+- Commit: `1d26bf6` (`docs: agregar contrato estático OpenAPI 3.0.3 en docs/openapi.yaml`).
+
+**Dificultades encontradas y por qué se construyó así:**
+
+1. **Contrato estático OpenAPI `3.0.3` en YAML frente a generación automática en código (`swaggo`/`kin-openapi`).** Introducir librerías Swagger o comentarios de anotación sobre `handlers/paciente.go` habría añadido dependencias al árbol de producción en `go.mod` (y potencial peso al binario o acoplamiento de capas en contra de `docs/constitution.md §1`). Se eligió un contrato YAML estático bajo `OpenAPI 3.0.3` (evitando `3.1.0` para conservar máxima compatibilidad con Swagger UI, Redoc, Postman y generadores de clientes) y validar la paridad externamente.
+2. **Error de sintaxis YAML en escalar sin comillas con `: ` (línea 692).** En el entorno local (`Python 3.15.2` sin `PyYAML`), escribir un validador scratch apoyado en `go.yaml.in/yaml/v3` (presente en la caché de módulos sin alterar `go.mod`) detectó de inmediato que la descripción plana de `/pacientes/{id}/controles/resumen` contenía `` `total_controles: 0` `` sin comillas, provocando `mapping values are not allowed in this context`. Se entrecomilló el escalar y se auditaron todas las líneas `description`/`summary` con `Select-String` antes de confirmar `0` errores.
+3. **Diferencias sutiles reales entre el código y un contrato estándar genérico.** Releer íntegramente `handlers/paciente.go` y `main.go` antes de redactar evitó tres imprecisiones contractuales: (a) `BodyLimit` (`413`) retorna `{"message": "Request Entity Too Large"}` vía `echo.ErrStatusRequestEntityTooLarge` (`manejarBindError`), mientras handlers/middlewares propios retornan `{"error": "..."}` (`ErrorResponse`), lo que exigió dos esquemas de error diferenciados; (b) `KeyAuth` exime `GET /`, pero `RateLimiter` solo exime `OPTIONS`, `GET /health` y `GET /ready`; y (c) `ordenarPacientes` incluye `altura` además de `nombre`/`edad`/`peso`/`porcentaje_grasa`, y `PatchPaciente` rechaza `altura: 0` o `null` aunque `POST`/`PUT` admitan omitir o enviar `0`.
+4. **Plantillas `:param` en Echo vs `{param}` en OpenAPI y verificación automática de paridad 1:1.** `SetupRoutes` registra pares `:param` (motor radix Echo v4) y `{param}` (retrocompatibilidad), mientras OpenAPI exige `{param}`. Normalizar las rutas reales extraídas de `main.go` y `handlers/paciente.go` en el validador scratch garantizó cobertura exacta de las `30` operaciones (`22` paths, incluyendo el alias `GET /pacientes/imc/{id}`) sin duplicar definiciones artificialmente.
+
+---
 ## Versión 1.0.28 - 2026-12-04
 
 ### Endpoint `GET /ready` (`ReadinessChecker`), exenciones HTTP estrictas y verificación CI `v1.0.27`

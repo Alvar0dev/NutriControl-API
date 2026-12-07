@@ -68,12 +68,14 @@
 - [done] Opción 1: Cobertura rama 500 en GetPacientesPage (`repoErrorGetPage`), cabecera Retry-After en 429 (`calcRetryAfterSeconds`) y logging estructurado `log/slog` (`RequestLoggerWithConfig`/`RecoverWithConfig`, v1.0.27) (commits 2918228 y da488dc)
 - [done] Documentar dificultades y decisiones de diseño v1.0.27 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md y estado ODD
 - [done] Opción 1: Endpoint GET /ready y sonda ReadinessChecker (`Ping` en Firestore/mock con timeout 2s, `200`/`503` sin fuga de detalles y exención estricta en GET `/ready` + `/health`, v1.0.28) (commit 2908c31)
-- [done] Documentar dificultades y decisiones de diseño v1.0.28 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md y estado ODD
-- [pending] Opción 1: Contrato estático OpenAPI 3 (`docs/openapi.yaml`) documentando todos los endpoints, esquemas, errores y auth para integraciones externas
+- [done] Documentar dificultades y decisiones de diseño v1.0.28 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md y estado ODD (commit 3a7cb50)
+- [done] Opción 1: Contrato estático OpenAPI 3.0.3 (`docs/openapi.yaml`, 1530 líneas, 30 operaciones / 22 paths, cero dependencias nuevas, v1.0.29) (commit 1d26bf6)
+- [done] Documentar dificultades y decisiones de diseño v1.0.29 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md y estado ODD
+- [pending] Opción 1: Test/check automatizado de paridad `docs/openapi.yaml` ↔ `e.Routes()` en Go / CI sin añadir dependencias externas nuevas
 - [pending] Opción 2: Evolucionar Auth hacia JWT (golang-jwt/jwt/v5) solo si se requieren múltiples usuarios o roles
 - [pending] Opción 3: Cuotas distribuidas (Redis/Cloud Armor) o índices compuestos en Firestore si escala el volumen multi-réplica o SearchPacientes
 
-=== Estado actual (2026-12-04) ===
+=== Estado actual (2026-12-07) ===
 
-Estado git: rama main actualizada (v1.0.28, 142 tests top-level en verde: nutricontrol 77.6%, handlers 88.7%, models y pkg/firestore 90.7%; go vet, go build y auditoría independiente read-only PASS; CI v1.0.27 run 47103824268 PASS en 49s con -race).
-Pendientes: ver plan.md (Opción 1: docs/openapi.yaml estático; Opción 2: JWT/roles si evoluciona Auth; Opción 3: cuotas distribuidas o índices compuestos).
+Estado git: rama main actualizada (v1.0.29, 142 tests top-level en verde: nutricontrol 77.6%, handlers 88.7%, models y pkg/firestore 90.7%; go vet, go build y validación OpenAPI 3.0.3 30/30 rutas PASS; CI v1.0.28 run 47329739598 PASS en 1m1s con -race).
+Pendientes: ver plan.md (Opción 1: test/check de paridad docs/openapi.yaml ↔ router; Opción 2: JWT/roles si evoluciona Auth; Opción 3: cuotas distribuidas o índices compuestos).
