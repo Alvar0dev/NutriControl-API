@@ -1,0 +1,1530 @@
+openapi: "3.0.3"
+info:
+  title: NutriControl API
+  version: "1.0.28"
+  description: |
+    API REST para gestión de pacientes y controles clínicos nutricionales desarrollada en Go 1.26 con Echo v4 y persistencia en Google Cloud Firestore (o repositorio mock en memoria para desarrollo y pruebas).
+
+    ### Autenticación opcional (`API_KEY`)
+    - Si la variable de entorno `API_KEY` está configurada (no vacía tras recortar espacios), todos los endpoints operativos requieren credencial validada en tiempo constante sobre digest SHA-256 mediante:
+      - `Authorization: Bearer <API_KEY>`, o
+      - `X-API-Key: <API_KEY>`
+    - Si `API_KEY` no está configurada, la autenticación queda desactivada en tiempo de ejecución.
+    - Los métodos `OPTIONS` y las rutas públicas `GET /`, `GET /health` y `GET /ready` están exentos de autenticación incluso cuando `API_KEY` está activa.
+
+    ### Protección de tráfico, límites y cabeceras
+    - **Rate limiting opcional** (`RATE_LIMIT_RPS` / `RATE_LIMIT_BURST`, acotados a `100000`): devuelve `429 Too Many Requests` con cabecera `Retry-After` (segundos enteros `>= 1`). Exento en `OPTIONS`, `GET /health` y `GET /ready` (`GET /` sí está sujeto al limitador cuando está activo).
+    - **Límite de tamaño del cuerpo** (`BODY_LIMIT`, por defecto `1M`): devuelve `413 Payload Too Large` con estructura de error estándar de Echo (`{"message": "Request Entity Too Large"}`).
+    - **CORS**: configurable por `CORS_ALLOWED_ORIGINS` (lista CSV de orígenes; vacío desactiva CORS).
+    - **Trazabilidad**: todas las respuestas incluyen `X-Request-Id` si lo genera o propaga `RequestID`.
+servers:
+  - url: http://localhost:8080
+    description: Servidor local por defecto (puerto configurable mediante PORT)
+tags:
+  - name: Sistema
+    description: Estado del servicio, liveness y readiness.
+  - name: Pacientes
+    description: Gestión CRUD, alta masiva, búsqueda, paginación, baja lógica, restauración y exportación CSV de pacientes.
+  - name: Analítica
+    description: Cálculo de IMC (OMS), conteo, estadísticas y reporte demográfico/nutricional.
+  - name: Controles Clínicos
+    description: Seguimiento evolutivo de peso, porcentaje de grasa, IMC, resúmenes temporales y exportación CSV por paciente.
+
+security:
+  - BearerAuth: []
+  - ApiKeyHeader: []
+
+paths:
+  /:
+    get:
+      tags: [Sistema]
+      summary: Bienvenida / estado básico de la API
+      operationId: getRoot
+      description: Devuelve un mensaje en texto plano confirmando que la API está operativa. Está exento de autenticación por `API_KEY`, aunque sí sujeto a `RateLimiter` si está habilitado.
+      security: []
+      responses:
+        "200":
+          description: Servicio operativo
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: API NutriControl Operativa
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /health:
+    get:
+      tags: [Sistema]
+      summary: Comprobación de vida (liveness probe)
+      operationId: healthCheck
+      description: Verifica que el proceso HTTP responde e indica el backend de almacenamiento configurado (`mock` o `firestore`). Exento de autenticación y rate limiting en peticiones `GET`.
+      security: []
+      responses:
+        "200":
+          description: Servicio activo
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+              examples:
+                mock:
+                  value:
+                    status: ok
+                    storage: mock
+                firestore:
+                  value:
+                    status: ok
+                    storage: firestore
+
+  /ready:
+    get:
+      tags: [Sistema]
+      summary: Comprobación de disponibilidad real (readiness probe)
+      operationId: readyCheck
+      description: Ejecuta una sonda con timeout de 2 segundos contra el repositorio configurado (`ReadinessChecker.Ping` o fallback `GetPage`) para validar conectividad real. Exento de autenticación y rate limiting en peticiones `GET`.
+      security: []
+      responses:
+        "200":
+          description: Repositorio disponible y listo para recibir tráfico
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadyResponse"
+              example:
+                status: ready
+                storage: firestore
+        "503":
+          description: Repositorio nulo o no disponible tras fallo/timeout de la sonda
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotReadyResponse"
+              examples:
+                sinRepositorio:
+                  value:
+                    status: not_ready
+                    storage: unknown
+                    error: Repositorio no disponible
+                falloAlmacenamiento:
+                  value:
+                    status: not_ready
+                    storage: firestore
+                    error: Almacenamiento no disponible
+
+  /pacientes:
+    get:
+      tags: [Pacientes]
+      summary: Listar pacientes activos
+      operationId: getPacientes
+      description: Obtiene pacientes activos paginados desde el repositorio (`limit` por defecto `10`, `offset` por defecto `0`) con filtro parcial opcional por `nombre` y ordenamiento en memoria.
+      parameters:
+        - $ref: "#/components/parameters/NombreQuery"
+        - $ref: "#/components/parameters/SortQuery"
+        - $ref: "#/components/parameters/OrderQuery"
+        - $ref: "#/components/parameters/LimitQuery"
+        - $ref: "#/components/parameters/OffsetQuery"
+      responses:
+        "200":
+          description: Lista de pacientes activos
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Paciente"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      tags: [Pacientes]
+      summary: Crear un paciente
+      operationId: createPaciente
+      description: Normaliza el campo `nombre` (recorta espacios sobrantes y aplica capitalización por palabra), valida las reglas clínicas e inserta un nuevo paciente activo.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PacienteInput"
+      responses:
+        "201":
+          description: Paciente creado correctamente
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Paciente"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pacientes/batch:
+    post:
+      tags: [Pacientes]
+      summary: Alta masiva atómica (validación) de pacientes
+      operationId: createPacientesBatch
+      description: Valida y normaliza todo el lote antes de persistir ningún registro. Si el arreglo está vacío o algún elemento falla la validación, rechaza la operación completa con `400 Bad Request` sin guardar cambios parciales.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              minItems: 1
+              items:
+                $ref: "#/components/schemas/PacienteInput"
+      responses:
+        "201":
+          description: Lote de pacientes creado correctamente
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Paciente"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pacientes/search:
+    get:
+      tags: [Pacientes]
+      summary: Buscar pacientes por múltiples criterios
+      operationId: searchPacientes
+      description: Consulta pacientes del repositorio (`limit`/`offset`) y filtra por coincidencia parcial de `nombre` (case-insensitive) y rangos inclusivos de edad, peso y porcentaje de grasa. Los filtros numéricos no parseables se omiten silenciosamente.
+      parameters:
+        - $ref: "#/components/parameters/NombreQuery"
+        - name: edad_min
+          in: query
+          description: Edad mínima inclusiva (entero).
+          schema:
+            type: integer
+        - name: edad_max
+          in: query
+          description: Edad máxima inclusiva (entero).
+          schema:
+            type: integer
+        - name: peso_min
+          in: query
+          description: Peso mínimo inclusivo en kg.
+          schema:
+            type: number
+            format: double
+        - name: peso_max
+          in: query
+          description: Peso máximo inclusivo en kg.
+          schema:
+            type: number
+            format: double
+        - name: porcentaje_grasa_min
+          in: query
+          description: Porcentaje de grasa corporal mínimo inclusivo.
+          schema:
+            type: number
+            format: double
+        - name: porcentaje_grasa_max
+          in: query
+          description: Porcentaje de grasa corporal máximo inclusivo.
+          schema:
+            type: number
+            format: double
+        - $ref: "#/components/parameters/SortQuery"
+        - $ref: "#/components/parameters/OrderQuery"
+        - $ref: "#/components/parameters/LimitQuery"
+        - $ref: "#/components/parameters/OffsetQuery"
+      responses:
+        "200":
+          description: Lista de pacientes que coinciden con los criterios
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Paciente"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pacientes/page:
+    get:
+      tags: [Pacientes]
+      summary: Listar pacientes activos con paginación por cursor
+      operationId: getPacientesPage
+      description: Paginación escalable por ID de documento (`OrderBy DocumentID` + `StartAfter`) que evita cargar toda la colección. El cursor no puede contener `/` y `limit` se acota a un máximo de `100` (por defecto `10`).
+      parameters:
+        - name: cursor
+          in: query
+          description: ID del último paciente recibido en la página anterior (no debe contener `/`).
+          schema:
+            type: string
+        - name: limit
+          in: query
+          description: Cantidad máxima de elementos por página (por defecto `10`, acotado a `100`).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 10
+      responses:
+        "200":
+          description: Página de pacientes activos y cursor para la siguiente consulta
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RespuestaPaginadaPacientes"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pacientes/stats:
+    get:
+      tags: [Analítica]
+      summary: Obtener estadísticas básicas de pacientes
+      operationId: statsPacientes
+      description: Calcula total, promedios de edad, peso y porcentaje de grasa corporal y arreglos ordenados ascendentemente de edades y pesos sobre los pacientes devueltos según `limit` y `offset`.
+      parameters:
+        - $ref: "#/components/parameters/LimitQuery"
+        - $ref: "#/components/parameters/OffsetQuery"
+      responses:
+        "200":
+          description: Resumen estadístico de pacientes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatsResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pacientes/reporte:
+    get:
+      tags: [Analítica]
+      summary: Obtener reporte analítico poblacional
+      operationId: reportePacientes
+      description: Agrega todo el padrón de pacientes activos (`limit=0, offset=0`) por rangos etarios (`menores` <18, `adultos` 18–65, `mayores` >65), clasificación nutricional OMS de IMC y promedios poblacionales redondeados a 2 decimales.
+      responses:
+        "200":
+          description: Reporte demográfico y nutricional consolidado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RespuestaReporte"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pacientes/count:
+    get:
+      tags: [Analítica]
+      summary: Contar pacientes activos
+      operationId: countPacientes
+      description: Devuelve la cantidad total de pacientes activos registrados.
+      responses:
+        "200":
+          description: Total de pacientes activos
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CountResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pacientes/export:
+    get:
+      tags: [Pacientes]
+      summary: Exportar padrón de pacientes a CSV
+      operationId: exportPacientesCSV
+      description: Descarga todos los pacientes activos en formato CSV compatible con RFC 4180 (`id,nombre,edad,peso,porcentaje_grasa,notas,altura`).
+      responses:
+        "200":
+          description: Archivo CSV descargable (`pacientes.csv`)
+          headers:
+            Content-Disposition:
+              description: Indica descarga adjunta del archivo `pacientes.csv`.
+              schema:
+                type: string
+                example: 'attachment; filename="pacientes.csv"'
+          content:
+            text/csv:
+              schema:
+                type: string
+                example: |
+                  id,nombre,edad,peso,porcentaje_grasa,notas,altura
+                  paciente-001,Ana García,30,64.5,22.4,Sin alergias,1.65
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pacientes/inactivos:
+    get:
+      tags: [Pacientes]
+      summary: Listar pacientes dados de baja lógica
+      operationId: getPacientesInactivos
+      description: Devuelve los pacientes marcados con `deleted_at != nil`.
+      responses:
+        "200":
+          description: Lista de pacientes inactivos
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Paciente"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pacientes/{id}/restore:
+    post:
+      tags: [Pacientes]
+      summary: Restaurar un paciente dado de baja lógica
+      operationId: restorePaciente
+      description: Reactiva un paciente previamente eliminado mediante soft delete (`deleted_at` vuelve a nulo).
+      parameters:
+        - $ref: "#/components/parameters/PacienteIDPath"
+      responses:
+        "200":
+          description: Paciente restaurado y activo nuevamente
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Paciente"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /pacientes/edad/{edad}:
+    get:
+      tags: [Pacientes]
+      summary: Filtrar pacientes por edad exacta
+      operationId: getPacientesPorEdad
+      description: Devuelve los pacientes activos cuya `edad` coincida exactamente con el entero especificado en la ruta.
+      parameters:
+        - name: edad
+          in: path
+          required: true
+          description: Edad exacta a buscar (debe ser un número entero).
+          schema:
+            type: integer
+            example: 30
+      responses:
+        "200":
+          description: Lista de pacientes con esa edad exacta (puede estar vacía)
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Paciente"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pacientes/{id}/imc:
+    get:
+      tags: [Analítica]
+      summary: Calcular IMC y categoría OMS de un paciente
+      operationId: getPacienteIMC
+      description: Calcula `IMC = peso / altura^2` redondeado a 2 decimales y devuelve su clasificación clínica OMS (`Bajo peso`, `Normal`, `Sobrepeso` u `Obesidad`). Falla con `400` si el paciente no tiene altura o peso válido.
+      parameters:
+        - $ref: "#/components/parameters/PacienteIDPath"
+      responses:
+        "200":
+          description: Cálculo y categorización de IMC
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RespuestaIMC"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /pacientes/imc/{id}:
+    get:
+      tags: [Analítica]
+      summary: Calcular IMC de un paciente (ruta alternativa)
+      operationId: getPacienteIMCLegacyAlias
+      description: Alias funcional idéntico a `GET /pacientes/{id}/imc` mantenido para compatibilidad con clientes previos.
+      parameters:
+        - $ref: "#/components/parameters/PacienteIDPath"
+      responses:
+        "200":
+          description: Cálculo y categorización de IMC
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RespuestaIMC"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /pacientes/{id}:
+    get:
+      tags: [Pacientes]
+      summary: Obtener un paciente activo por ID
+      operationId: getPacienteByID
+      parameters:
+        - $ref: "#/components/parameters/PacienteIDPath"
+      responses:
+        "200":
+          description: Paciente encontrado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Paciente"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+    put:
+      tags: [Pacientes]
+      summary: Reemplazar un paciente activo
+      operationId: updatePaciente
+      description: Reemplaza todos los campos clínicos del paciente activo tras normalizar `nombre` y validar los rangos completos.
+      parameters:
+        - $ref: "#/components/parameters/PacienteIDPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PacienteInput"
+      responses:
+        "200":
+          description: Paciente actualizado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Paciente"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+    patch:
+      tags: [Pacientes]
+      summary: Actualizar parcialmente un paciente activo
+      operationId: patchPaciente
+      description: Actualiza únicamente los campos presentes en el JSON enviado (`nombre`, `edad`, `peso`, `altura`, `porcentaje_grasa`, `notas`) validando tipos estrictos en JSON (rechaza `null`, decimales en `edad` y valores fuera de rango).
+      parameters:
+        - $ref: "#/components/parameters/PacienteIDPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PacientePatchInput"
+      responses:
+        "200":
+          description: Paciente actualizado parcialmente
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Paciente"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+    delete:
+      tags: [Pacientes]
+      summary: Dar de baja lógica (soft delete) a un paciente
+      operationId: deletePaciente
+      description: Marca `deleted_at` en el paciente activo, excluyéndolo de listados, búsquedas y gestión de controles hasta una eventual restauración.
+      parameters:
+        - $ref: "#/components/parameters/PacienteIDPath"
+      responses:
+        "204":
+          description: Paciente dado de baja lógica correctamente (sin cuerpo)
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /pacientes/{id}/controles:
+    get:
+      tags: [Controles Clínicos]
+      summary: Listar controles clínicos de un paciente
+      operationId: getControlesPaciente
+      description: Devuelve el historial de controles clínicos del paciente activo ordenado cronológicamente por `fecha` ascendente, con filtrado opcional por rango temporal y paginación.
+      parameters:
+        - $ref: "#/components/parameters/PacienteIDPath"
+        - $ref: "#/components/parameters/DesdeQuery"
+        - $ref: "#/components/parameters/HastaQuery"
+        - $ref: "#/components/parameters/LimitQuery"
+        - $ref: "#/components/parameters/OffsetQuery"
+      responses:
+        "200":
+          description: Historial de controles clínicos
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ControlClinico"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      tags: [Controles Clínicos]
+      summary: Registrar un control clínico para un paciente
+      operationId: createControlPaciente
+      description: Registra una medición clínica asociada a un paciente activo. Si se omite `fecha`, asigna la hora actual UTC; si el paciente tiene `altura > 0`, calcula automáticamente el `imc`.
+      parameters:
+        - $ref: "#/components/parameters/PacienteIDPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ControlClinicoInput"
+      responses:
+        "201":
+          description: Control clínico registrado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ControlClinico"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pacientes/{id}/controles/resumen:
+    get:
+      tags: [Controles Clínicos]
+      summary: Obtener resumen evolutivo de controles
+      operationId: getResumenControlesPaciente
+      description: "Calcula valores iniciales, actuales y deltas redondeados a 2 decimales (`delta_peso`, `delta_porcentaje_grasa`, `delta_imc`) dentro del rango temporal opcional `?desde=&hasta=`. Si el paciente no tiene controles en el rango, devuelve `200 OK` con `total_controles: 0`."
+      parameters:
+        - $ref: "#/components/parameters/PacienteIDPath"
+        - $ref: "#/components/parameters/DesdeQuery"
+        - $ref: "#/components/parameters/HastaQuery"
+      responses:
+        "200":
+          description: Resumen evolutivo del paciente
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResumenControles"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pacientes/{id}/controles/export:
+    get:
+      tags: [Controles Clínicos]
+      summary: Exportar controles clínicos de un paciente a CSV
+      operationId: exportControlesPacienteCSV
+      description: Descarga en formato CSV RFC 4180 (`id,paciente_id,fecha,peso,porcentaje_grasa,imc,notas`) el historial cronológico del paciente activo, con filtrado opcional `?desde=&hasta=`.
+      parameters:
+        - $ref: "#/components/parameters/PacienteIDPath"
+        - $ref: "#/components/parameters/DesdeQuery"
+        - $ref: "#/components/parameters/HastaQuery"
+      responses:
+        "200":
+          description: Archivo CSV descargable (`controles.csv`)
+          headers:
+            Content-Disposition:
+              description: Indica descarga adjunta del archivo `controles.csv`.
+              schema:
+                type: string
+                example: 'attachment; filename="controles.csv"'
+          content:
+            text/csv:
+              schema:
+                type: string
+                example: |
+                  id,paciente_id,fecha,peso,porcentaje_grasa,imc,notas
+                  control-001,paciente-001,2026-10-01T10:00:00Z,64.5,22.4,23.69,Control inicial
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pacientes/{id}/controles/ultimo:
+    get:
+      tags: [Controles Clínicos]
+      summary: Obtener el control clínico más reciente
+      operationId: getUltimoControlPaciente
+      description: Devuelve el control cronológicamente más reciente del paciente activo. Retorna `404` si el paciente no existe, fue dado de baja o aún no tiene controles registrados.
+      parameters:
+        - $ref: "#/components/parameters/PacienteIDPath"
+      responses:
+        "200":
+          description: Último control clínico del paciente
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ControlClinico"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /pacientes/{id}/controles/{controlId}:
+    get:
+      tags: [Controles Clínicos]
+      summary: Obtener un control clínico puntual por ID
+      operationId: getControlPacienteByID
+      parameters:
+        - $ref: "#/components/parameters/PacienteIDPath"
+        - $ref: "#/components/parameters/ControlIDPath"
+      responses:
+        "200":
+          description: Control clínico encontrado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ControlClinico"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    put:
+      tags: [Controles Clínicos]
+      summary: Reemplazar un control clínico puntual
+      operationId: updateControlPaciente
+      description: Reemplaza los datos del control clínico y recalcula `imc` con la `altura` actual del paciente. Si `fecha` se omite o es cero, el repositorio preserva la fecha existente.
+      parameters:
+        - $ref: "#/components/parameters/PacienteIDPath"
+        - $ref: "#/components/parameters/ControlIDPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ControlClinicoInput"
+      responses:
+        "200":
+          description: Control clínico actualizado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ControlClinico"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      tags: [Controles Clínicos]
+      summary: Actualizar parcialmente un control clínico puntual
+      operationId: patchControlPaciente
+      description: Actualiza únicamente los campos enviados (`fecha`, `peso`, `porcentaje_grasa`, `notas`) con validación estricta de tipos JSON y recálculo automático de `imc` según la `altura` vigente del paciente.
+      parameters:
+        - $ref: "#/components/parameters/PacienteIDPath"
+        - $ref: "#/components/parameters/ControlIDPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ControlClinicoPatchInput"
+      responses:
+        "200":
+          description: Control clínico actualizado parcialmente
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ControlClinico"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      tags: [Controles Clínicos]
+      summary: Eliminar un control clínico puntual
+      operationId: deleteControlPaciente
+      parameters:
+        - $ref: "#/components/parameters/PacienteIDPath"
+        - $ref: "#/components/parameters/ControlIDPath"
+      responses:
+        "204":
+          description: Control clínico eliminado correctamente (sin cuerpo)
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: API Key enviada en la cabecera `Authorization` con esquema `Bearer <API_KEY>`. Activa únicamente cuando la variable de entorno `API_KEY` está configurada en el servidor.
+    ApiKeyHeader:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: API Key enviada directamente en la cabecera `X-API-Key`. Activa únicamente cuando la variable de entorno `API_KEY` está configurada en el servidor.
+
+  parameters:
+    PacienteIDPath:
+      name: id
+      in: path
+      required: true
+      description: Identificador único del paciente.
+      schema:
+        type: string
+        example: paciente-001
+    ControlIDPath:
+      name: controlId
+      in: path
+      required: true
+      description: Identificador único del control clínico.
+      schema:
+        type: string
+        example: control-001
+    NombreQuery:
+      name: nombre
+      in: query
+      description: Filtro parcial sobre `nombre` sin distinción entre mayúsculas y minúsculas.
+      schema:
+        type: string
+    SortQuery:
+      name: sort
+      in: query
+      description: Campo de ordenamiento en memoria.
+      schema:
+        type: string
+        enum: [nombre, edad, peso, porcentaje_grasa, altura]
+    OrderQuery:
+      name: order
+      in: query
+      description: Dirección del ordenamiento (`asc` por defecto).
+      schema:
+        type: string
+        enum: [asc, desc]
+        default: asc
+    LimitQuery:
+      name: limit
+      in: query
+      description: Máximo de registros a devolver (por defecto `10`; valores no numéricos o `<= 0` mantienen `10`).
+      schema:
+        type: integer
+        minimum: 1
+        default: 10
+    OffsetQuery:
+      name: offset
+      in: query
+      description: Cantidad de registros a omitir desde el inicio (por defecto `0`).
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+    DesdeQuery:
+      name: desde
+      in: query
+      description: Fecha inicial inclusiva del filtro temporal en formato `YYYY-MM-DD` (interpretado como `00:00:00Z`) o `RFC3339`.
+      schema:
+        type: string
+        example: "2026-10-01"
+    HastaQuery:
+      name: hasta
+      in: query
+      description: Fecha final inclusiva del filtro temporal en formato `YYYY-MM-DD` (ajustado a `23:59:59.999999999Z`) o `RFC3339`.
+      schema:
+        type: string
+        example: "2026-12-31"
+
+  responses:
+    BadRequest:
+      description: Datos de entrada, parámetros o formato JSON inválidos
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error: "El campo 'peso' debe ser mayor que 0 y menor o igual a 500"
+    Unauthorized:
+      description: API Key ausente o inválida (cuando `API_KEY` está configurada)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error: No autorizado
+    NotFound:
+      description: Recurso no encontrado o dado de baja lógica
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error: No se encontró paciente con ID paciente-001
+    PayloadTooLarge:
+      description: El tamaño del cuerpo supera el límite configurado en `BODY_LIMIT` (por defecto `1M`)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/EchoMessageError"
+          example:
+            message: Request Entity Too Large
+    TooManyRequests:
+      description: Límite de peticiones excedido (`RATE_LIMIT_RPS` / `RATE_LIMIT_BURST`)
+      headers:
+        Retry-After:
+          description: Tiempo sugerido en segundos enteros (`>= 1`, acotado a `86400`) antes de reintentar.
+          schema:
+            type: integer
+            minimum: 1
+            example: 1
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error: Demasiadas peticiones, intente nuevamente más tarde
+    InternalError:
+      description: Error interno al consultar o persistir en el repositorio
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error: Error al obtener pacientes
+
+  schemas:
+    Paciente:
+      type: object
+      required: [nombre, edad, peso, porcentaje_grasa, notas]
+      properties:
+        id:
+          type: string
+          description: Identificador único generado automáticamente (`paciente-<n>`) o asignado en alta si viene informado.
+          example: paciente-001
+        nombre:
+          type: string
+          description: Nombre normalizado del paciente.
+          example: Ana García
+        edad:
+          type: integer
+          minimum: 1
+          maximum: 120
+          example: 30
+        peso:
+          type: number
+          format: double
+          minimum: 0
+          exclusiveMinimum: true
+          maximum: 500
+          description: Peso corporal en kilogramos (`> 0` y `<= 500`).
+          example: 64.5
+        altura:
+          type: number
+          format: double
+          description: Altura en metros (`0.30` a `2.50`; opcional, omitida si es `0`).
+          example: 1.65
+        porcentaje_grasa:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          example: 22.4
+        notas:
+          type: string
+          example: Control mensual sin observaciones
+        deleted_at:
+          type: string
+          format: date-time
+          description: Marca temporal UTC de baja lógica cuando el paciente está inactivo; se omite en pacientes activos.
+
+    PacienteInput:
+      type: object
+      required: [nombre, edad, peso, porcentaje_grasa]
+      properties:
+        id:
+          type: string
+          description: Identificador opcional en creación (`POST`); en `PUT` prevalece el `{id}` de la ruta.
+        nombre:
+          type: string
+          description: Nombre del paciente (obligatorio y no vacío; el servidor normaliza espacios y capitalización).
+          example: ana garcía
+        edad:
+          type: integer
+          minimum: 1
+          maximum: 120
+          example: 30
+        peso:
+          type: number
+          format: double
+          minimum: 0
+          exclusiveMinimum: true
+          maximum: 500
+          description: Peso en kilogramos (`> 0` y `<= 500`).
+          example: 64.5
+        altura:
+          type: number
+          format: double
+          description: Altura opcional en metros; si es distinta de `0`, debe estar entre `0.30` y `2.50`.
+          example: 1.65
+        porcentaje_grasa:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          example: 22.4
+        notas:
+          type: string
+          example: Sin alergias conocidas
+
+    PacientePatchInput:
+      type: object
+      description: Al menos un campo a actualizar; todos son opcionales y no admiten valores `null`.
+      properties:
+        nombre:
+          type: string
+          description: Debe contener texto no vacío tras recortar espacios.
+          example: Ana García López
+        edad:
+          type: integer
+          minimum: 1
+          maximum: 120
+          description: Debe ser número entero JSON exacto (se rechazan decimales como `30.5`).
+          example: 31
+        peso:
+          type: number
+          format: double
+          minimum: 0
+          exclusiveMinimum: true
+          maximum: 500
+          example: 63.8
+        altura:
+          type: number
+          format: double
+          minimum: 0.3
+          maximum: 2.5
+          description: En actualización parcial debe estar entre `0.30` y `2.50` metros.
+          example: 1.66
+        porcentaje_grasa:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          example: 21.5
+        notas:
+          type: string
+          example: Ajuste de plan calórico
+
+    ControlClinico:
+      type: object
+      required: [paciente_id, fecha, peso, porcentaje_grasa]
+      properties:
+        id:
+          type: string
+          example: control-001
+        paciente_id:
+          type: string
+          example: paciente-001
+        fecha:
+          type: string
+          format: date-time
+          description: Fecha y hora UTC del control (`RFC3339`).
+          example: "2026-10-01T10:00:00Z"
+        peso:
+          type: number
+          format: double
+          minimum: 0
+          exclusiveMinimum: true
+          maximum: 500
+          example: 64.5
+        porcentaje_grasa:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          example: 22.4
+        imc:
+          type: number
+          format: double
+          description: IMC calculado automáticamente (`peso / altura^2` redondeado a 2 decimales) si el paciente tiene altura registrada (`> 0`).
+          example: 23.69
+        notas:
+          type: string
+          example: Evolución favorable
+
+    ControlClinicoInput:
+      type: object
+      required: [peso, porcentaje_grasa]
+      properties:
+        fecha:
+          type: string
+          format: date-time
+          description: Fecha UTC en formato `RFC3339`. En `POST` si se omite usa `time.Now().UTC()`; en `PUT` preserva la fecha existente si se omite.
+          example: "2026-10-01T10:00:00Z"
+        peso:
+          type: number
+          format: double
+          minimum: 0
+          exclusiveMinimum: true
+          maximum: 500
+          example: 64.5
+        porcentaje_grasa:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          example: 22.4
+        notas:
+          type: string
+          example: Control mensual
+
+    ControlClinicoPatchInput:
+      type: object
+      description: Al menos un campo a modificar; no admite valores `null`.
+      properties:
+        fecha:
+          type: string
+          description: Fecha no vacía en formato `YYYY-MM-DD` (00:00:00Z) o `RFC3339`.
+          example: "2026-10-15"
+        peso:
+          type: number
+          format: double
+          minimum: 0
+          exclusiveMinimum: true
+          maximum: 500
+          example: 63.9
+        porcentaje_grasa:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          example: 21.8
+        notas:
+          type: string
+          example: Descenso sostenido
+
+    ResumenControles:
+      type: object
+      required:
+        - paciente_id
+        - total_controles
+        - peso_inicial
+        - peso_actual
+        - delta_peso
+        - porcentaje_grasa_inicial
+        - porcentaje_grasa_actual
+        - delta_porcentaje_grasa
+        - imc_inicial
+        - imc_actual
+        - delta_imc
+      properties:
+        paciente_id:
+          type: string
+          example: paciente-001
+        total_controles:
+          type: integer
+          minimum: 0
+          example: 3
+        fecha_inicio:
+          type: string
+          format: date-time
+          description: Fecha del primer control del rango (omitida si `total_controles == 0`).
+        fecha_fin:
+          type: string
+          format: date-time
+          description: Fecha del último control del rango (omitida si `total_controles == 0`).
+        peso_inicial:
+          type: number
+          format: double
+          example: 68.0
+        peso_actual:
+          type: number
+          format: double
+          example: 64.5
+        delta_peso:
+          type: number
+          format: double
+          description: Variación (`peso_actual - peso_inicial`) redondeada a 2 decimales.
+          example: -3.5
+        porcentaje_grasa_inicial:
+          type: number
+          format: double
+          example: 25.0
+        porcentaje_grasa_actual:
+          type: number
+          format: double
+          example: 22.4
+        delta_porcentaje_grasa:
+          type: number
+          format: double
+          description: Variación de grasa corporal redondeada a 2 decimales.
+          example: -2.6
+        imc_inicial:
+          type: number
+          format: double
+          example: 24.98
+        imc_actual:
+          type: number
+          format: double
+          example: 23.69
+        delta_imc:
+          type: number
+          format: double
+          description: Variación de IMC redondeada a 2 decimales (`0` si inicial o actual es `0`).
+          example: -1.29
+
+    RespuestaIMC:
+      type: object
+      required: [id, nombre, peso, altura, imc, clasificacion]
+      properties:
+        id:
+          type: string
+          example: paciente-001
+        nombre:
+          type: string
+          example: Ana García
+        peso:
+          type: number
+          format: double
+          example: 64.5
+        altura:
+          type: number
+          format: double
+          example: 1.65
+        imc:
+          type: number
+          format: double
+          example: 23.69
+        clasificacion:
+          type: string
+          enum: [Bajo peso, Normal, Sobrepeso, Obesidad]
+          example: Normal
+
+    RespuestaPaginadaPacientes:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Paciente"
+        next_cursor:
+          type: string
+          description: Cursor para la página siguiente (`""` cuando no hay más resultados).
+          example: paciente-010
+
+    StatsResponse:
+      type: object
+      required:
+        - total
+        - edad_promedio
+        - peso_promedio
+        - porcentaje_grasa_promedio
+        - edades
+        - pesos
+      properties:
+        total:
+          type: integer
+          minimum: 0
+          example: 2
+        edad_promedio:
+          type: number
+          format: double
+          example: 32.5
+        peso_promedio:
+          type: number
+          format: double
+          example: 71.25
+        porcentaje_grasa_promedio:
+          type: number
+          format: double
+          example: 21.1
+        edades:
+          type: array
+          description: Edades ordenadas de forma ascendente.
+          items:
+            type: integer
+          example: [28, 37]
+        pesos:
+          type: array
+          description: Pesos ordenados de forma ascendente.
+          items:
+            type: number
+            format: double
+          example: [64.5, 78.0]
+
+    GruposEtarios:
+      type: object
+      required: [menores, adultos, mayores]
+      properties:
+        menores:
+          type: integer
+          description: Pacientes con `edad < 18`.
+          example: 1
+        adultos:
+          type: integer
+          description: Pacientes con `18 <= edad <= 65`.
+          example: 8
+        mayores:
+          type: integer
+          description: Pacientes con `edad > 65`.
+          example: 1
+
+    ClasificacionIMCPoblacion:
+      type: object
+      required: [bajo_peso, normal, sobrepeso, obesidad, sin_datos]
+      properties:
+        bajo_peso:
+          type: integer
+          example: 1
+        normal:
+          type: integer
+          example: 5
+        sobrepeso:
+          type: integer
+          example: 2
+        obesidad:
+          type: integer
+          example: 1
+        sin_datos:
+          type: integer
+          description: Pacientes sin `altura > 0` o `peso > 0`.
+          example: 1
+
+    PromediosReporte:
+      type: object
+      required: [edad, peso, porcentaje_grasa, imc]
+      properties:
+        edad:
+          type: number
+          format: double
+          example: 35.4
+        peso:
+          type: number
+          format: double
+          example: 69.8
+        porcentaje_grasa:
+          type: number
+          format: double
+          example: 22.15
+        imc:
+          type: number
+          format: double
+          description: Promedio calculado únicamente sobre pacientes con IMC computable (`0` si ninguno tiene altura y peso válidos).
+          example: 23.45
+
+    RespuestaReporte:
+      type: object
+      required: [total, grupos_etarios, clasificacion_imc, promedios]
+      properties:
+        total:
+          type: integer
+          minimum: 0
+          example: 10
+        grupos_etarios:
+          $ref: "#/components/schemas/GruposEtarios"
+        clasificacion_imc:
+          $ref: "#/components/schemas/ClasificacionIMCPoblacion"
+        promedios:
+          $ref: "#/components/schemas/PromediosReporte"
+
+    CountResponse:
+      type: object
+      required: [total]
+      properties:
+        total:
+          type: integer
+          minimum: 0
+          example: 10
+
+    HealthResponse:
+      type: object
+      required: [status, storage]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+          example: ok
+        storage:
+          type: string
+          enum: [mock, firestore]
+          example: mock
+
+    ReadyResponse:
+      type: object
+      required: [status, storage]
+      properties:
+        status:
+          type: string
+          enum: [ready]
+          example: ready
+        storage:
+          type: string
+          enum: [mock, firestore]
+          example: firestore
+
+    NotReadyResponse:
+      type: object
+      required: [status, storage, error]
+      properties:
+        status:
+          type: string
+          enum: [not_ready]
+          example: not_ready
+        storage:
+          type: string
+          enum: [mock, firestore, unknown]
+          example: firestore
+        error:
+          type: string
+          example: Almacenamiento no disponible
+
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: Mensaje de error devuelto por los handlers o middlewares de autenticación y rate limiting.
+          example: Invalid request
+
+    EchoMessageError:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+          description: Mensaje de error HTTP estándar devuelto por Echo (por ejemplo, al superar `BODY_LIMIT`).
+          example: Request Entity Too Large
