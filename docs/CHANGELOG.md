@@ -1,5 +1,27 @@
 # CHANGELOG.md
 
+## Versión 1.0.30 - 2026-12-09
+
+### Test automatizado de paridad `docs/openapi.yaml` ↔ router Echo (`openapi_test.go`) y verificación CI `v1.0.29`
+
+- **Suite de contrato OpenAPI en `package main` (`openapi_test.go`, `go.mod`)**:
+  - Agregados `TestOpenAPIContratoParidadRouter` y `TestValidarContratoOpenAPIErrores` (`1` escenario válido mínimo + `14` casos negativos table-driven) junto al validador puro `validarContratoOpenAPI`.
+  - **Paridad bidireccional 1:1 en vivo contra Echo**: `TestOpenAPIContratoParidadRouter` instancia `newEchoWithConfig` con `APIKey` activa y `Logger: newStructuredLogger(io.Discard)`, extrae `e.Routes()`, verifica que toda ruta parametrizada conserve el formato `:param` del radix tree de Echo, deduce dinámicamente con `detectarRutasPublicasAuth` qué rutas no devuelven `401` (`GET /`, `GET /health`, `GET /ready`) y valida contra `docs/openapi.yaml` las **30 operaciones HTTP** sobre **22 paths únicos** y **30 `operationId` únicos**.
+  - **Reglas estructurales OpenAPI `3.0.3` y YAML**: detecta errores de sintaxis YAML y claves duplicadas, claves no-string (`map[any]any` como `200:` sin comillas), versión distinta de `"3.0.3"`, referencias locales `#/...` rotas (`resolverPunteroJSON`), `operationId` duplicados, parámetros `{param}` ausentes o sin `required: true` (tanto en operación como en path item), `security: []` omitido en rutas públicas o colocado en rutas clínicas, y `exclusiveMinimum`/`exclusiveMaximum` no booleanos.
+  - **Dependencias en `go.mod`**: `go mod tidy` promovió únicamente `go.yaml.in/yaml/v3 v3.0.5` desde `// indirect` a `require` directo sin modificar `go.sum` ni descargar paquetes; `go list -f '{{.Imports}}'` y `go mod why go.yaml.in/yaml/v3` confirman que entra solo vía `nutricontrol.test` (cero impacto en el binario de producción).
+- **Verificación y CI**:
+  - Suite completa tras refactor post-auditoría (`PASS` en auditoría read-only por `Risk: item 5`): `go vet ./...` y `go build ./...` OK, `go test -v -run OpenAPI .` silencioso y PASS, y `go test -cover -count=1 ./...` verde (`144` tests top-level: `nutricontrol` `77.6%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`).
+  - Confirmada vía `gh run list` la corrida en verde de CI `v1.0.29` (`eaf406f`, run `47847782005`, `1m12s` en `ubuntu-latest` con Go `1.26.1` y `-race -cover`).
+- Commit: `ff605f4` (`test: agregar validación automatizada de paridad OpenAPI 3.0.3 contra router Echo`).
+
+**Dificultades encontradas y por qué se construyó así:**
+
+1. **Promoción acotada a tests sin alterar el grafo de producción ni `go.sum`.** Escribir un parser YAML manual en stdlib habría introducido falsos negativos en anclas, multilínea y claves duplicadas, mientras `go.yaml.in/yaml/v3 v3.0.5` ya figuraba en `go.mod` como dependencia indirecta. Al aislar la importación en `openapi_test.go`, `go mod tidy` la promovió a `require` directo manteniendo `go.sum` intacto y dejando el binario compilado (`go build ./...`) sin dependencia YAML.
+2. **Derivación dinámica de `Skipper` mediante `detectarRutasPublicasAuth` frente a duplicar listas en tests (sugerencia de auditoría read-only).** Mantener un mapa estático `rutasPublicasSinAPIKey` en `openapi_test.go` habría obligado a sincronizar manualmente futuros cambios en `KeyAuthWithConfig.Skipper` de `main.go`. Consultar el propio `newEchoWithConfig` con `APIKey` activa vía `httptest` garantiza coherencia automática entre el middleware real y las marcas `security: []` del YAML.
+3. **Claves no-string (`map[any]any`) y preservación del formato `:param` en Echo.** En `go.yaml.in/yaml/v3`, una clave YAML numérica sin comillas (ej. `200:` en `responses:`) decodifica como `map[any]any` y esquivaría un recorrido limitado a `map[string]any`; `validarNodosOpenAPI` rechaza `map[any]any` explícitamente y continúa recorriendo el subárbol. Además, `extraerRutasRouter` comprueba que toda ruta parametrizada mantenga su registro con `:param` y no quede únicamente con llaves literales `{param}`.
+4. **Cobertura de regresiones contractuales sin pasos extra en CI.** Integrar `TestOpenAPIContratoParidadRouter` en el paquete raíz `.` ejecuta automáticamente la verificación de paridad `docs/openapi.yaml` ↔ `e.Routes()` dentro de `.github/workflows/ci.yml` (`go test -race -cover`) sin modificar el workflow ni depender de herramientas externas (`Node`/`Python`/`Docker`).
+
+---
 ## Versión 1.0.29 - 2026-12-07
 
 ### Contrato estático OpenAPI 3.0.3 (`docs/openapi.yaml`) y verificación CI `v1.0.28`

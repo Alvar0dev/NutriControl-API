@@ -21,6 +21,7 @@ nutricontrol/
 │       └── ci.yml                 # CI en GitHub Actions (vet, test -race, build).
 ├── main.go                        # Entry point. Echo + middlewares + timeouts + graceful shutdown.
 ├── main_test.go                   # Tests de arranque, middlewares, timeouts y graceful shutdown.
+├── openapi_test.go                # Tests de paridad docs/openapi.yaml ↔ router Echo y validación OpenAPI 3.0.3.
 ├── Dockerfile                     # Build multi-stage (golang:1.26-alpine → distroless:nonroot).
 ├── .dockerignore                  # Excluye .git, docs, odd, binarios y archivos no-runtime del build.
 ├── go.mod / go.sum                # Módulo `nutricontrol`.
@@ -215,8 +216,8 @@ go vet ./...                     # Verificación estándar
 | Área | Estado |
 |------|--------|
 | Código fuente | Servidor HTTP endurecido (`main.go`: `PORT`, `BODY_LIMIT`, `CORS_ALLOWED_ORIGINS`, `RATE_LIMIT_RPS`/`RATE_LIMIT_BURST` acotados a `100000` + `Retry-After` en `429`, `API_KEY` con `SHA-256`, `TRUST_PROXY`/`e.IPExtractor`, logging JSON `log/slog` vía `RequestLoggerWithConfig`/`RecoverWithConfig`, `strictJSONSerializer`, timeouts, `graceful shutdown`), CRUD completo de pacientes (`GET/POST/PUT/PATCH/DELETE` soft delete, `restore`, `inactivos`, `PatchPaciente` con validación estricta de tipos), paginación por cursor `StartAfter` (`GetPage` y `GET /pacientes/page`) y controles clínicos (`GET/POST /pacientes/:id/controles`, `GET /pacientes/:id/controles/ultimo`, `GET/PUT/PATCH/DELETE /pacientes/:id/controles/:controlId`, `resumen` con `?desde=&hasta=`, `export`), `GET /health`, `GET /ready` (sonda `ReadinessChecker.Ping` con timeout `2s`), IMC, reporte analítico, alta masiva, búsqueda con filtros/orden/paginación, `stats`, `count`, exportación CSV con `altura`, filtro por edad y validaciones clínicas. |
-| Tests | `go test -cover -count=1 ./...` verde (142 tests top-level: `nutricontrol` 77.6%, `handlers` 88.7%, `models` [no statements], `pkg/firestore` 90.7%). |
-| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` en `actions/checkout@v7` + `actions/setup-go@v7` (Node.js 24) con `go test -race -cover -count=1 ./...` en verde (runs `45597881616`, `45799288074`, `45982386942`, `46133299193`, `46442775688`, `46647487239`, `46864086014`, `47103824268` y `47329739598` en `1m1s` sin avisos Node 20). |
+| Tests | `go test -cover -count=1 ./...` verde (144 tests top-level: `nutricontrol` 77.6%, `handlers` 88.7%, `models` [no statements], `pkg/firestore` 90.7%, incluyendo paridad OpenAPI 3.0.3 ↔ router). |
+| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` en `actions/checkout@v7` + `actions/setup-go@v7` (Node.js 24) con `go test -race -cover -count=1 ./...` en verde (runs `45597881616`, `45799288074`, `45982386942`, `46133299193`, `46442775688`, `46647487239`, `46864086014`, `47103824268`, `47329739598` y `47847782005` en `1m12s` sin avisos Node 20). |
 | Docs | `PROJECT_INDEX.md` consolidado. Contrato estático OpenAPI `3.0.3` en `docs/openapi.yaml`. `odd/task/estado-actual-proyecto.md` vigente. |
 | Seguimiento ODD | `odd/task/estado-actual-proyecto.md` vigente. `feature-c4-search.md` y `feature-b-paginacion-firestore.md` archivados en `odd/tasks/archive/`. |
 | Ignorados | `*.exe`, `*.dll`, `.atl/` vía `.gitignore` (commit `3f78f12`). |
@@ -514,7 +515,17 @@ go vet ./...                     # Verificación estándar
   - Suite completa sin cambios en código Go (`go test -cover -count=1 ./...` verde con `142` tests top-level: `77.6%` / `88.7%` / `[no statements]` / `90.7%`; `go vet ./...` y `go build ./...` OK; CI `v1.0.28` run `47329739598` PASS en `1m1s` con `-race`).
   - Commit: `1d26bf6 docs: agregar contrato estático OpenAPI 3.0.3 en docs/openapi.yaml`.
 
-### 6.32 Dificultades acumuladas y decisiones de diseño
+### 6.32 Feature: Test automatizado de paridad `docs/openapi.yaml` ↔ router Echo (`openapi_test.go`) y verificación CI `v1.0.29` (v1.0.30)
+
+- **Validación contractual continua en `package main` (`openapi_test.go`, `go.mod`)**:
+  - `TestOpenAPIContratoParidadRouter`: evalúa `docs/openapi.yaml` contra `newEchoWithConfig` con `APIKey` activa (`Logger: newStructuredLogger(io.Discard)`), verifica conservación del formato `:param` de Echo (`extraerRutasRouter`), deduce en vivo las rutas exentas de `401` (`detectarRutasPublicasAuth`: `GET /`, `GET /health`, `GET /ready`) y confirma `22` paths, `30` operaciones y `30` `operationId` únicos sin `$ref` rotos.
+  - `TestValidarContratoOpenAPIErrores`: `1` caso mínimo válido + `14` casos negativos table-driven cubriendo YAML malformado/duplicado, claves no-string (`map[any]any`), versión distinta de `3.0.3`, rutas faltantes/sobrantes, `$ref` rotos, `operationId` duplicados, `{param}` sin declarar/sin `required: true`, `security: []` indebido/faltante, `exclusiveMinimum` numérico y rutas sin `:param`.
+  - Promoción vía `go mod tidy` de `go.yaml.in/yaml/v3 v3.0.5` desde `// indirect` a `require` directo sin modificar `go.sum`; `go list -f '{{.Imports}}'` y `go mod why` confirman alcance exclusivo en `nutricontrol.test` (cero dependencias YAML en producción).
+- **Verificación y CI (`go test`, auditoría, GitHub Actions)**:
+  - Auditoría independiente read-only `PASS` (incorporando derivación dinámica de auth, rechazo de `map[any]any` y chequeo de `:param`), seguida de `go vet ./...`, `go build ./...`, `TestOpenAPIContratoParidadRouter` + `TestValidarContratoOpenAPIErrores` (`PASS`), `go test -cover -count=1 ./...` (`144` tests top-level: `nutricontrol` `77.6%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`) y CI `v1.0.29` run `47847782005` (`1m12s`, `-race -cover`).
+  - Commit: `ff605f4 test: agregar validación automatizada de paridad OpenAPI 3.0.3 contra router Echo`.
+
+### 6.33 Dificultades acumuladas y decisiones de diseño
 
 1. **`c.Response().Body.Bytes()` no compila en Echo v4**: Echo v4 eliminó `.Body` de `*echo.Response`. En los tests se lee el cuerpo mediante `c.Response().Writer.(*httptest.ResponseRecorder).Body.Bytes()` (commit `b3754f1`).
 2. **Parámetros de ruta (`c.Param`) vacíos al invocar handlers directo en tests**: Echo v4 guarda `pnames` y `pvalues` en campos no exportados del contexto. Se creó el helper `setParam(c, key, value)` con `reflect` + `unsafe.Pointer` para inyectar parámetros en tests unitarios sin pasar por el router.
@@ -579,6 +590,9 @@ go vet ./...                     # Verificación estándar
 61. **Detección de escalar YAML sin comillas con `: ` (línea 692)**: validar en scratch con `go.yaml.in/yaml/v3` (ante ausencia de `PyYAML` en Python `3.15.2`) detectó un escalar plain con `` `total_controles: 0` `` interpretado como mapping key; se entrecomilló y se auditó el resto del YAML (`0` errores).
 62. **Modelado exacto de errores duales y asimetrías de middlewares**: `BodyLimit` (`413`) retorna `{"message": "Request Entity Too Large"}` vía Echo estándar frente a `{"error": "..."}` (`ErrorResponse`), `GET /` está exento de `API_KEY` pero no de `RateLimiter` (`429` posible), `ordenarPacientes` incluye `altura`, y `PatchPaciente` rechaza `altura: 0` o `null`.
 63. **Paridad automatizada 1:1 router↔OpenAPI sin tocar `go.mod`**: el validador scratch normalizó las rutas `:param`/{param} de `SetupRoutes` + `main.go` confirmando cobertura exacta de las `30` operaciones (`22` paths, `0` `$ref` rotos y `0` `operationId` duplicados).
+64. **Promoción solo-test de `go.yaml.in/yaml/v3` en `go.mod`**: importar `go.yaml.in/yaml/v3 v3.0.5` exclusivamente desde `openapi_test.go` mueve la línea de `// indirect` a `require` directo con `go mod tidy` sin alterar `go.sum` ni incluir la librería en el binario de producción (`go list -f '{{.Imports}}' .`).
+65. **Derivación dinámica del `Skipper` de `API_KEY` en `openapi_test.go`**: `detectarRutasPublicasAuth` prueba `newEchoWithConfig` con `APIKey` activa (`Logger: newStructuredLogger(io.Discard)`) en lugar de duplicar manualmente una lista de rutas públicas, evitando desincronización si cambia `main.go`.
+66. **Rechazo de claves YAML no-string (`map[any]any`) y resguardo de `:param` en Echo**: `validarNodosOpenAPI` detecta claves sin comillas (p. ej. `200:` en `responses:`) que pasarían por `map[any]any`, y `extraerRutasRouter` falla si alguna ruta parametrizada se registra solo como `{param}` literal sin formato `:param`.
 
 ## 7. Convenciones de entrega
 

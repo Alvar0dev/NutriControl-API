@@ -68,6 +68,7 @@ S3: "Crea el archivo `odd/task/<feature>.md` para documentar la funcionalidad o 
 | T47 | S1 | inline | done | `da488dc` feat: agregar Retry-After en 429 y logging estructurado slog en main.go |
 | T48 | S1 | inline | done | `2908c31` feat: agregar endpoint GET /ready y sonda ReadinessChecker |
 | T49 | S1 | inline | done | `1d26bf6` docs: agregar contrato estático OpenAPI 3.0.3 en docs/openapi.yaml |
+| T50 | S1 | inline | done | `ff605f4` test: agregar validación automatizada de paridad OpenAPI 3.0.3 contra router Echo |
 
 ## Log
 
@@ -336,6 +337,16 @@ L55: [asistente] Verificada corrida CI `47329739598` (`v1.0.28`, `3a7cb50`) en v
 L56: [usuario] "Guarda todo el proceso en la documentacion con todas las dificultades encontradas y el porque se ha construido asi, commitealo y pushealo. y plantea el estado y los todo para mañana continuar con el proyecto."
 L56: [asistente] Documentación consolidada con todas las dificultades y decisiones de diseño v1.0.29 (contrato estático OpenAPI `3.0.3` vs codegen en runtime, detección YAML de escalar con `: ` en línea 692, modelado de `413` `EchoMessageError` vs `ErrorResponse` y asimetría `KeyAuth` vs `RateLimiter` en `GET /`, y validador scratch 1:1 router↔contrato) en `docs/CHANGELOG.md`, `PROJECT_INDEX.md` (2, 3.2, 6, 6.31 y 6.32), `AGENTS.md`, `docs/arquitectura-y-defensa.md`, `plan.md`, `odd/task/estado-actual-proyecto.md` y `todo`.
 - Planteado el estado actual y los TODOs para mañana (Opción 1: test/check automatizado de paridad `docs/openapi.yaml`↔router en Go o CI sin nuevas deps externas; Opción 2: evolución a `JWT` si se suman usuarios/roles; Opción 3: cuotas distribuidas Redis/Cloud Armor o índices compuestos en Firestore para `SearchPacientes`).
+
+L57: [usuario] "Planifica bien como hacer los todo y como reflejarlos en la documentacion" → "si dale caña"
+L57: [asistente] Verificada corrida CI `47847782005` (`v1.0.29`, `eaf406f`) en verde (`1m12s` con `-race -cover`) e implementada `RED → GREEN → refactor` la Opción 1 (`v1.0.30`, commit `ff605f4`, `Risk: item 5`):
+- `openapi_test.go`: agregados `TestOpenAPIContratoParidadRouter` y `TestValidarContratoOpenAPIErrores` (`1` válido + `14` casos negativos table-driven) verificando YAML/claves duplicadas, `map[any]any`, versión `3.0.3`, `$ref` locales, `operationId` únicos, `{param}` / `required: true`, `exclusiveMinimum` bool, formato `:param` en Echo (`extraerRutasRouter`) y derivación en vivo de rutas públicas (`detectarRutasPublicasAuth` contra `newEchoWithConfig` con `APIKey` activa y `io.Discard`).
+- `go.mod`: `go mod tidy` promovió únicamente `go.yaml.in/yaml/v3 v3.0.5` desde `// indirect` a `require` directo sin modificar `go.sum`; `go list -f '{{.Imports}}'` y `go mod why` confirman alcance exclusivo en `nutricontrol.test` (cero YAML en el binario de producción).
+- Auditoría independiente read-only `PASS`, seguida de refactor de las 3 observaciones menores y re-verificación completa (`go vet ./...`, `go build ./...`, `go test -v -run OpenAPI .`, `go test -cover -count=1 ./...` con `144` tests top-level: `77.6%` / `88.7%` / `[no statements]` / `90.7%`).
+
+L58: [usuario] "Guarda todo el proceso en la documentacion con todas las dificultades encontradas y el porque se ha construido asi, commitealo y pushealo. y plantea el estado y los todo para mañana continuar con el proyecto."
+L58: [asistente] Documentación consolidada con todas las dificultades y decisiones de diseño v1.0.30 (promoción solo-test de `go.yaml.in/yaml/v3` sin tocar `go.sum` ni binario productivo, derivación dinámica de `Skipper` vía `detectarRutasPublicasAuth`, rechazo de `map[any]any` y preservación de `:param` en Echo, más ejecución automática en CI sin cambios al workflow) en `docs/CHANGELOG.md`, `PROJECT_INDEX.md` (2, 6, 6.32 y 6.33), `AGENTS.md`, `docs/arquitectura-y-defensa.md`, `plan.md`, `odd/task/estado-actual-proyecto.md` y `todo`.
+- Planteado el estado actual y los TODOs para mañana (Opción 1: evolución a `JWT` con `golang-jwt/jwt/v5` si entran usuarios/roles; Opción 2: cuotas distribuidas Redis/Cloud Armor o índices compuestos en Firestore para `SearchPacientes`; Opción 3: validación de esquema OpenAPI completo o smoke test de arranque/despliegue con `env` de producción).
 
 
 
