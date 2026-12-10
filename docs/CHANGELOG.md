@@ -1,5 +1,28 @@
 # CHANGELOG.md
 
+## Versión 1.0.31 - 2026-12-10
+
+### Validación de payloads JSON contra OpenAPI (`openapi_test.go`) y job `docker-smoke` en CI (`.github/workflows/ci.yml`)
+
+- **Validación en vivo de respuestas HTTP contra `components/schemas` (`openapi_test.go`)**:
+  - Agregados `TestValidarSchemaJSONErrores` (`8` subtests unitarios) y `TestOpenAPIRespuestasHandlersContraSchemas`, junto al motor recursivo de esquema (`validarRespuestaHTTPContraOpenAPI`, `validarValorContraSchema`, `validarObjetoContraSchema`, `validarNumeroContraSchema`, `validarValorEnEnum`, `resolverSchema`, `aFloat64`) sin nuevas dependencias en `go.mod`.
+  - **Cobertura `30/30` operaciones reales**: dispara peticiones HTTP contra `newEchoWithConfig` (con `APIKey`, `BodyLimit: "1K"`, `RateLimiter` y mock de fallo `repoReadyFailingContrato`) y verifica `validadas == 30` cubriendo `200`, `201`, `204` sin cuerpo, `400`, `401`, `404`, `413` (`EchoMessageError`), `429` (`ErrorResponse` + cabecera `Retry-After`), `503` `/ready` (`NotReadyResponse`), `text/plain` (`GET /`) y `text/csv` con `Content-Disposition` (`/pacientes/export`, `/pacientes/{id}/controles/export`).
+  - **Reglas estrictas de esquema**: comprueba campos `required`, rechaza propiedades extra no declaradas en `docs/openapi.yaml`, valida enteros estrictos (`integer`), límites numéricos `minimum`/`exclusiveMinimum`/`maximum`, `enum`, `format: date-time` (`RFC3339Nano`) y `items` recursivos en arreglos.
+- **Smoke test de contenedor en GitHub Actions (`.github/workflows/ci.yml`)**:
+  - Agregado job `docker-smoke` (`needs: test`, `actions/checkout@v7` en `ubuntu-latest`): construye `Dockerfile` (`nutricontrol:ci-smoke`), levanta el binario Distroless con `NUTRICONTROL_USE_MOCK=true` y `API_KEY`, verifica `GET /health` (`"status":"ok"`), `GET /ready` (`"status":"ready"`), rechazo `401` sin credencial, `200` con `X-API-Key`, `201` en `POST /pacientes` con `Bearer`, `docker stop -t 5` (`SIGTERM`), salida `0` en `docker wait` y el log JSON `"servidor detenido correctamente"`.
+- **Verificación y CI**:
+  - Auditoría independiente read-only: `PASS`; sintaxis YAML de `.github/workflows/ci.yml` verificada con `go.yaml.in/yaml/v3` en scratch (`CI YAML PASS: jobs=2`); `go vet ./...`, `go build ./...` y `go test -cover -count=1 ./...` en verde (`146` tests top-level: `nutricontrol` `77.6%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`). *(Nota: `docker-smoke` no pudo correrse localmente en Windows por estar apagado el daemon Docker; queda para corrida real en GitHub Actions tras el push).*
+  - Confirmada vía `gh run list` la corrida en verde de CI `v1.0.30` (`6531606`, run `48282790390`, `1m33s` en `ubuntu-latest` con Go `1.26.1` y `-race -cover`).
+- Commits: `891abe4` (`test: validar payloads y cabeceras HTTP reales contra schemas de openapi.yaml`) y `549e97d` (`ci: agregar job docker-smoke para validar contenedor Distroless y graceful shutdown`).
+
+**Dificultades encontradas y por qué se construyó así:**
+
+1. **Conversión numérica heterogénea en YAML vs JSON (`aFloat64`) y rechazo estricto de campos extra.** Al decodificar `docs/openapi.yaml` con `go.yaml.in/yaml/v3`, cotas como `minimum: 1` o `maximum: 500` llegan como `int` mientras que `minimum: 0.3` llega como `float64`, a diferencia de `json.Unmarshal` donde todo número entra como `float64`. Se normalizó con `aFloat64` (`float64`/`int`/`int64`), y `validarObjetoContraSchema` rechaza cualquier clave JSON no declarada en `properties` para atrapar de inmediato campos añadidos en handlers/modelos sin actualizar el YAML.
+2. **Garantía real de cobertura `30/30` mediante `validadas` y fallos sintéticos.** Sin un registro explícito por `metodo + openAPIPath`, es fácil cubrir solo el happy path y omitir alias o endpoints secundarios (`GET /pacientes/imc/{id}`, `/resumen` vacío, `/ultimo`, `413`, `429`, `503`). Exigir `assert.Len(t, validadas, 30)` junto a `repoReadyFailingContrato` fuerza cobertura real de las `30` operaciones y de todos los formatos de error diferenciados (`ErrorResponse`, `EchoMessageError` y `NotReadyResponse`).
+3. **Prevención de `SIGPIPE` (`141`) bajo `set -euo pipefail` y prueba de `SIGTERM` en `docker-smoke`.** En Bash con `pipefail`, `curl ... | grep -q` o `docker logs ... | grep -q` puede abortar por `SIGPIPE` si `grep -q` cierra la lectura al hacer match antes de cerrarse el escritor; capturar primero `HEALTH_BODY`, `READY_BODY` y `CONTAINER_LOGS` en variables y filtrar con `printf ... | grep -Fq` elimina esa carrera. Además, se omitió `--rm` en `docker run` (limpiando con `trap cleanup EXIT`) para poder inspeccionar `docker wait == 0` y los logs posteriores al `docker stop -t 5`.
+4. **Ausencia de daemon Docker activo localmente en Windows.** `docker.exe` estaba instalado pero `docker info` falló con código `1`; para no emitir un falso positivo se validó el workflow por inspección de pares YAML (`go.yaml.in/yaml/v3`), revisión exhaustiva contra `Dockerfile`/`.dockerignore`/`main.go` y auditoría independiente read-only (`PASS`), dejando la comprobación runtime del job `docker-smoke` al push en `ubuntu-latest`.
+
+---
 ## Versión 1.0.30 - 2026-12-09
 
 ### Test automatizado de paridad `docs/openapi.yaml` ↔ router Echo (`openapi_test.go`) y verificación CI `v1.0.29`

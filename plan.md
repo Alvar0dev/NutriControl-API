@@ -1,6 +1,6 @@
 # Plan de Continuación — NutriControl API
 
-Hoja de ruta operativa para retomar las siguientes sesiones sin reprocesar análisis ni arquitectura. Parte del estado posterior a **v1.0.30** (tests de paridad automatizada `docs/openapi.yaml` ↔ router Echo en `openapi_test.go` en commit `ff605f4`, CI v1.0.29 run `47847782005` PASS `1m12s` con `-race`) manteniendo `go.yaml.in/yaml/v3` aislado exclusivamente en tests.
+Hoja de ruta operativa para retomar las siguientes sesiones sin reprocesar análisis ni arquitectura. Parte del estado posterior a **v1.0.31** (validación de payloads JSON reales `30/30` en `openapi_test.go` commit `891abe4` + job `docker-smoke` en `.github/workflows/ci.yml` commit `549e97d`, CI v1.0.30 run `48282790390` PASS `1m33s` con `-race`) con la suite de contrato OpenAPI y smoke test de contenedor completos.
 
 ---
 
@@ -15,9 +15,10 @@ Hoja de ruta operativa para retomar las siguientes sesiones sin reprocesar anál
 | **Completada (`2908c31`)** | **Endpoint `GET /ready` (`ReadinessChecker.Ping`)** | `Risk: item 2 y item 3` — auditoría `PASS` | Sonda real a Firestore (`Select(DocumentID).Limit(1)`, `defer iter.Stop()`) o mock con timeout `2s`; `200 ready` / `503 not_ready` sin fugas; exención estricta solo a `GET /ready` (y `/health`). |
 | **Completada (`1d26bf6`)** | **Contrato OpenAPI 3 estático (`docs/openapi.yaml`)** | `Risk: none` | Cero dependencias nuevas; `1530` líneas en OpenAPI `3.0.3`, `30` operaciones sobre `22` paths, `BearerAuth`/`ApiKeyHeader`, errores duales (`ErrorResponse` y `EchoMessageError`) y paridad verificada en scratch con `go.yaml.in/yaml/v3`. |
 | **Completada (`ff605f4`)** | **Test automático de paridad `docs/openapi.yaml` ↔ router (`openapi_test.go`)** | `Risk: item 5` (promoción `go.mod`) — auditoría `PASS` | Verifica en `go test` / CI paridad 1:1 (`22` paths, `30` ops, `:param`), `$ref`, `operationId`, `map[any]any`, `exclusiveMinimum` bool y `Skipper` en vivo (`detectarRutasPublicasAuth`). `go.yaml.in/yaml/v3` solo en tests (`go.sum` intacto). |
+| **Completada (`891abe4`, `549e97d`)** | **Validación de payloads JSON contra `openapi.yaml` y smoke test Docker en CI** | `Risk: item 5` y `item 6` — auditoría `PASS` | `TestOpenAPIRespuestasHandlersContraSchemas` valida las `30` operaciones reales + errores `400/401/404/413/429/503` + cabeceras (`Retry-After`, `Content-Disposition`); `docker-smoke` en `.github/workflows/ci.yml` verifica imagen `Dockerfile`, auth y `SIGTERM` en `ubuntu-latest` tras el push. |
+| **Verificación rápida (inicio día siguiente)** | **Confirmar primera corrida en verde de `docker-smoke` en GitHub Actions** | `Risk: none` | Revisar `gh run list --limit 3` sobre `v1.0.31` (al no haber daemon Docker activo en Windows local). |
 | **Opcional (1.º)** | **Evolución a `JWT` (`golang-jwt/jwt/v5`)** | `Risk: item 2` y `item 5` → verificador read-only | Solo si entran múltiples usuarios o roles (`sub`/`role`/`exp`, `HS256` vs `RS256`/JWKS, convivencia opcional con `API_KEY`) + actualización de `BearerAuth` en `docs/openapi.yaml`. |
 | **Opcional (2.º)** | **Cuotas distribuidas o índices compuestos en Firestore** | `Risk: item 5` o `item 1` | Redis/Cloud Armor para rate limit multi-réplica, o `firestore.indexes.json` + cursores si el volumen de `SearchPacientes` supera la escala en memoria. |
-| **Opcional (3.º)** | **Contratos JSON / validación de esquemas HTTP contra `openapi.yaml` o smoke test de contenedor en CI** | `Risk: item 5` o `none` | Verificar que payloads reales en tests (`Paciente`, `ResumenControles`, `RespuestaReporte`, errores `413`/`429`/`503`) cumplen los schemas de `docs/openapi.yaml`, o construir/probar el `Dockerfile` en CI. |
 
 Cadena activa de middlewares en `newEchoWithConfig` (`main.go`):
 
@@ -41,10 +42,10 @@ IPExtractor (ExtractIPDirect | ExtractIPFromXFFHeader si TRUST_PROXY=true) → R
 
 ---
 
-## 4. Receta C — Contrato estático OpenAPI 3.0.3 y paridad en tests (`✅ completada en 1d26bf6 + ff605f4`)
+## 4. Receta C — Contrato estático OpenAPI 3.0.3, validación de schemas y smoke test Docker (`✅ completada en 1d26bf6 + ff605f4 + 891abe4 + 549e97d`)
 
-- **Implementado (`v1.0.29` `1d26bf6` + `v1.0.30` `ff605f4`):** archivo `docs/openapi.yaml` (`OpenAPI 3.0.3`, `1530` líneas, `22` paths y `30` operaciones) protegido automáticamente por `openapi_test.go` (`TestOpenAPIContratoParidadRouter` y `TestValidarContratoOpenAPIErrores`, validando `:param`, `detectarRutasPublicasAuth` en vivo con `APIKey`, `map[any]any`, `$ref` y `operationId` mediante `go.yaml.in/yaml/v3` aislado exclusivamente en tests).
-- **Pendiente opcional futuro:** validar en tests que los cuerpos JSON devueltos por handlers coinciden campo por campo con `components/schemas` de `docs/openapi.yaml`, o incorporar build/smoke test Docker en CI.
+- **Implementado (`v1.0.29` `1d26bf6` + `v1.0.30` `ff605f4` + `v1.0.31` `891abe4` y `549e97d`):** archivo `docs/openapi.yaml` (`OpenAPI 3.0.3`, `1530` líneas, `22` paths y `30` operaciones) protegido doblemente en `openapi_test.go` (paridad de rutas/métodos/`Skipper` y validación estricta de payloads JSON + cabeceras de las `30` operaciones reales), más job `docker-smoke` en `.github/workflows/ci.yml` sobre `Dockerfile`.
+- **Pendiente de verificación post-push:** confirmar vía `gh run list` la primera corrida real de `docker-smoke` en `ubuntu-latest`.
 
 ---
 
@@ -56,8 +57,8 @@ Siguiendo `docs/organizacion-documentacion.md`, **primero commitear las unidades
   - `go mod tidy` (si cambió `go.mod`), `go vet ./...`, `go build ./...`, `go test -cover -count=1 ./...`.
   - Si el cambio toca seguridad (`item 2`), contratos públicos (`item 3`), concurrencia (`item 4`) o entrega/deps (`item 5`): ejecutar subagente auditor read-only (`research`) y aislar su commit.
   - Recordar que `go test -race` no corre en Windows local sin `gcc`; validar en CI (`ubuntu-latest`) tras el push.
-- [ ] **`docs/CHANGELOG.md`:** nueva sección de versión (`v1.0.31+`) con features, hashes exactos, cobertura/tests y bloque **"Dificultades encontradas y por qué se construyó así"**.
-- [ ] **`PROJECT_INDEX.md`:** actualizar árbol (si aplica), §3.1/§3.2/§4.1 según corresponda, tabla §5.4 de variables de entorno, tabla §6 de estado, agregar subsección `§6.xx` de feature, desplazar/renumerar `### Dificultades acumuladas y decisiones de diseño` (actualmente `§6.33`) y añadir los nuevos aprendizajes.
+- [ ] **`docs/CHANGELOG.md`:** nueva sección de versión (`v1.0.32+`) con features, hashes exactos, cobertura/tests y bloque **"Dificultades encontradas y por qué se construyó así"**.
+- [ ] **`PROJECT_INDEX.md`:** actualizar árbol (si aplica), §3.1/§3.2/§4.1 según corresponda, tabla §5.4 de variables de entorno, tabla §6 de estado, agregar subsección `§6.xx` de feature, desplazar/renumerar `### Dificultades acumuladas y decisiones de diseño` (actualmente `§6.34`) y añadir los nuevos aprendizajes.
 - [ ] **`AGENTS.md`:** resumen operativo corto en `Current Architecture` (sin duplicar el detalle del changelog).
 - [ ] **`docs/arquitectura-y-defensa.md`:** actualizar conteo total de tests, sección 4 (evolución), sección 5 (Q&A afectada) y **limpiar §6 Deuda técnica** retirando lo resuelto.
 - [ ] **`odd/task/estado-actual-proyecto.md`:** añadir filas `Txx` con hashes en `## Tasks` y entradas `Lxx` en `## Log`.

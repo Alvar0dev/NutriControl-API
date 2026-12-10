@@ -72,12 +72,14 @@
 - [done] Opción 1: Contrato estático OpenAPI 3.0.3 (`docs/openapi.yaml`, 1530 líneas, 30 operaciones / 22 paths, cero dependencias nuevas, v1.0.29) (commit 1d26bf6)
 - [done] Documentar dificultades y decisiones de diseño v1.0.29 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md y estado ODD (commit eaf406f)
 - [done] Opción 1: Test automatizado de paridad `docs/openapi.yaml` ↔ `e.Routes()` (`openapi_test.go` + promoción solo-test de `go.yaml.in/yaml/v3` en `go.mod`, v1.0.30) (commit ff605f4)
-- [done] Documentar dificultades y decisiones de diseño v1.0.30 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md y estado ODD
+- [done] Documentar dificultades y decisiones de diseño v1.0.30 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md y estado ODD (commit 6531606)
+- [done] Opción 3: Validación automática de payloads/cabeceras reales contra `docs/openapi.yaml` (`30/30` ops en `openapi_test.go`, commit `891abe4`) y job `docker-smoke` en `.github/workflows/ci.yml` (commit `549e97d`, v1.0.31)
+- [done] Documentar dificultades y decisiones de diseño v1.0.31 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md y estado ODD
+- [pending] Verificar corrida `docker-smoke` en GitHub Actions tras el push (`gh run list --limit 3` sobre v1.0.31)
 - [pending] Opción 1: Evolucionar Auth hacia JWT (golang-jwt/jwt/v5) solo si se requieren múltiples usuarios o roles (+ BearerAuth JWT en openapi.yaml)
 - [pending] Opción 2: Cuotas distribuidas (Redis/Cloud Armor) o índices compuestos en Firestore si escala el volumen multi-réplica o SearchPacientes
-- [pending] Opción 3: Validación automática de esquemas JSON de handlers contra `components/schemas` de `docs/openapi.yaml` o smoke test Docker en CI
 
-=== Estado actual (2026-12-09) ===
+=== Estado actual (2026-12-10) ===
 
-Estado git: rama main actualizada (v1.0.30, 144 tests top-level en verde: nutricontrol 77.6%, handlers 88.7%, models y pkg/firestore 90.7%; go vet, go build, auditoría read-only y paridad OpenAPI 3.0.3 ↔ Echo 30/30 PASS; CI v1.0.29 run 47847782005 PASS en 1m12s con -race).
-Pendientes: ver plan.md (Opción 1: JWT/roles si evoluciona Auth; Opción 2: cuotas distribuidas o índices compuestos; Opción 3: validación de schemas JSON o smoke test Docker en CI).
+Estado git: rama main actualizada (v1.0.31, 146 tests top-level en verde: nutricontrol 77.6%, handlers 88.7%, models y pkg/firestore 90.7%; go vet, go build, auditoría read-only, YAML CI y validación OpenAPI 3.0.3 30/30 rutas + schemas JSON PASS; CI v1.0.30 run 48282790390 PASS en 1m33s con -race; `docker-smoke` pendiente de corrida en GitHub Actions Linux).
+Pendientes: verificar `docker-smoke` en CI y, si aplica según necesidad de producto, Opción 1 (JWT/roles) u Opción 2 (cuotas distribuidas / índices compuestos Firestore).

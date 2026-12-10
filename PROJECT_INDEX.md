@@ -18,10 +18,10 @@ Mapa de navegación, comandos de desarrollo y estado actual del proyecto. No ree
 nutricontrol/
 ├── .github/
 │   └── workflows/
-│       └── ci.yml                 # CI en GitHub Actions (vet, test -race, build).
+│       └── ci.yml                 # CI en GitHub Actions (vet, test -race, build y docker-smoke).
 ├── main.go                        # Entry point. Echo + middlewares + timeouts + graceful shutdown.
 ├── main_test.go                   # Tests de arranque, middlewares, timeouts y graceful shutdown.
-├── openapi_test.go                # Tests de paridad docs/openapi.yaml ↔ router Echo y validación OpenAPI 3.0.3.
+├── openapi_test.go                # Tests de paridad router y validación JSON/cabeceras contra docs/openapi.yaml.
 ├── Dockerfile                     # Build multi-stage (golang:1.26-alpine → distroless:nonroot).
 ├── .dockerignore                  # Excluye .git, docs, odd, binarios y archivos no-runtime del build.
 ├── go.mod / go.sum                # Módulo `nutricontrol`.
@@ -216,8 +216,8 @@ go vet ./...                     # Verificación estándar
 | Área | Estado |
 |------|--------|
 | Código fuente | Servidor HTTP endurecido (`main.go`: `PORT`, `BODY_LIMIT`, `CORS_ALLOWED_ORIGINS`, `RATE_LIMIT_RPS`/`RATE_LIMIT_BURST` acotados a `100000` + `Retry-After` en `429`, `API_KEY` con `SHA-256`, `TRUST_PROXY`/`e.IPExtractor`, logging JSON `log/slog` vía `RequestLoggerWithConfig`/`RecoverWithConfig`, `strictJSONSerializer`, timeouts, `graceful shutdown`), CRUD completo de pacientes (`GET/POST/PUT/PATCH/DELETE` soft delete, `restore`, `inactivos`, `PatchPaciente` con validación estricta de tipos), paginación por cursor `StartAfter` (`GetPage` y `GET /pacientes/page`) y controles clínicos (`GET/POST /pacientes/:id/controles`, `GET /pacientes/:id/controles/ultimo`, `GET/PUT/PATCH/DELETE /pacientes/:id/controles/:controlId`, `resumen` con `?desde=&hasta=`, `export`), `GET /health`, `GET /ready` (sonda `ReadinessChecker.Ping` con timeout `2s`), IMC, reporte analítico, alta masiva, búsqueda con filtros/orden/paginación, `stats`, `count`, exportación CSV con `altura`, filtro por edad y validaciones clínicas. |
-| Tests | `go test -cover -count=1 ./...` verde (144 tests top-level: `nutricontrol` 77.6%, `handlers` 88.7%, `models` [no statements], `pkg/firestore` 90.7%, incluyendo paridad OpenAPI 3.0.3 ↔ router). |
-| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` en `actions/checkout@v7` + `actions/setup-go@v7` (Node.js 24) con `go test -race -cover -count=1 ./...` en verde (runs `45597881616`, `45799288074`, `45982386942`, `46133299193`, `46442775688`, `46647487239`, `46864086014`, `47103824268`, `47329739598` y `47847782005` en `1m12s` sin avisos Node 20). |
+| Tests | `go test -cover -count=1 ./...` verde (146 tests top-level: `nutricontrol` 77.6%, `handlers` 88.7%, `models` [no statements], `pkg/firestore` 90.7%, cubriendo paridad 30/30 y schemas JSON reales contra `docs/openapi.yaml`). |
+| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` (`actions/checkout@v7` + `actions/setup-go@v7`, Node.js 24, `go test -race -cover -count=1 ./...` + job `docker-smoke` añadido en v1.0.31) en verde (runs `45597881616`, `45799288074`, `45982386942`, `46133299193`, `46442775688`, `46647487239`, `46864086014`, `47103824268`, `47329739598`, `47847782005` y `48282790390` en `1m33s` sin avisos Node 20). |
 | Docs | `PROJECT_INDEX.md` consolidado. Contrato estático OpenAPI `3.0.3` en `docs/openapi.yaml`. `odd/task/estado-actual-proyecto.md` vigente. |
 | Seguimiento ODD | `odd/task/estado-actual-proyecto.md` vigente. `feature-c4-search.md` y `feature-b-paginacion-firestore.md` archivados en `odd/tasks/archive/`. |
 | Ignorados | `*.exe`, `*.dll`, `.atl/` vía `.gitignore` (commit `3f78f12`). |
@@ -525,7 +525,17 @@ go vet ./...                     # Verificación estándar
   - Auditoría independiente read-only `PASS` (incorporando derivación dinámica de auth, rechazo de `map[any]any` y chequeo de `:param`), seguida de `go vet ./...`, `go build ./...`, `TestOpenAPIContratoParidadRouter` + `TestValidarContratoOpenAPIErrores` (`PASS`), `go test -cover -count=1 ./...` (`144` tests top-level: `nutricontrol` `77.6%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`) y CI `v1.0.29` run `47847782005` (`1m12s`, `-race -cover`).
   - Commit: `ff605f4 test: agregar validación automatizada de paridad OpenAPI 3.0.3 contra router Echo`.
 
-### 6.33 Dificultades acumuladas y decisiones de diseño
+### 6.33 Feature: Validación de payloads JSON OpenAPI (`openapi_test.go`) y job `docker-smoke` en CI (`.github/workflows/ci.yml`) + verificación CI `v1.0.30` (v1.0.31)
+
+- **Validación en vivo de respuestas y cabeceras contra `docs/openapi.yaml` (`openapi_test.go`)**:
+  - `TestValidarSchemaJSONErrores` (`8` subtests) y `TestOpenAPIRespuestasHandlersContraSchemas`: validan recursivamente `required`, propiedades estrictas (sin campos extra), `integer`/`number`/`boolean`/`string`/`enum`, `format: date-time` (`RFC3339Nano`), `array` (`items`) y `$ref` encadenados sobre las **30 operaciones HTTP** reales (`200`, `201`, `204`, `400`, `401`, `404`, `413` `EchoMessageError`, `429` + `Retry-After`, `503` `/ready` con `repoReadyFailingContrato`, `text/plain` y `text/csv` + `Content-Disposition`).
+- **Smoke test Docker automatizado en CI (`.github/workflows/ci.yml`)**:
+  - Agregado job `docker-smoke` (`needs: test`, `actions/checkout@v7` en `ubuntu-latest`): `docker build` de `Dockerfile`, arranque en mock con `API_KEY`, comprobación `/health`, `/ready`, `401`, `200` (`X-API-Key`), `201` (`Bearer`), `docker stop -t 5`, `docker wait == 0` y log `"servidor detenido correctamente"`.
+- **Verificación y CI**:
+  - Auditoría independiente read-only `PASS`; YAML `ci.yml` validado (`CI YAML PASS: jobs=2`); `go vet ./...`, `go build ./...` y `go test -cover -count=1 ./...` verdes (`146` tests top-level: `77.6%` / `88.7%` / `[no statements]` / `90.7%`); CI `v1.0.30` run `48282790390` `PASS` (`1m33s`, `-race`). *(Ejecución runtime de `docker-smoke` queda pendiente del push al estar apagado Docker Desktop localmente).*
+  - Commits: `891abe4` (`test: validar payloads y cabeceras HTTP reales contra schemas de openapi.yaml`) y `549e97d` (`ci: agregar job docker-smoke para validar contenedor Distroless y graceful shutdown`).
+
+### 6.34 Dificultades acumuladas y decisiones de diseño
 
 1. **`c.Response().Body.Bytes()` no compila en Echo v4**: Echo v4 eliminó `.Body` de `*echo.Response`. En los tests se lee el cuerpo mediante `c.Response().Writer.(*httptest.ResponseRecorder).Body.Bytes()` (commit `b3754f1`).
 2. **Parámetros de ruta (`c.Param`) vacíos al invocar handlers directo en tests**: Echo v4 guarda `pnames` y `pvalues` en campos no exportados del contexto. Se creó el helper `setParam(c, key, value)` con `reflect` + `unsafe.Pointer` para inyectar parámetros en tests unitarios sin pasar por el router.
@@ -593,6 +603,8 @@ go vet ./...                     # Verificación estándar
 64. **Promoción solo-test de `go.yaml.in/yaml/v3` en `go.mod`**: importar `go.yaml.in/yaml/v3 v3.0.5` exclusivamente desde `openapi_test.go` mueve la línea de `// indirect` a `require` directo con `go mod tidy` sin alterar `go.sum` ni incluir la librería en el binario de producción (`go list -f '{{.Imports}}' .`).
 65. **Derivación dinámica del `Skipper` de `API_KEY` en `openapi_test.go`**: `detectarRutasPublicasAuth` prueba `newEchoWithConfig` con `APIKey` activa (`Logger: newStructuredLogger(io.Discard)`) en lugar de duplicar manualmente una lista de rutas públicas, evitando desincronización si cambia `main.go`.
 66. **Rechazo de claves YAML no-string (`map[any]any`) y resguardo de `:param` en Echo**: `validarNodosOpenAPI` detecta claves sin comillas (p. ej. `200:` en `responses:`) que pasarían por `map[any]any`, y `extraerRutasRouter` falla si alguna ruta parametrizada se registra solo como `{param}` literal sin formato `:param`.
+67. **Normalización numérica `YAML` vs `JSON` (`aFloat64`) y validación estricta `30/30` en `openapi_test.go`**: `yaml.v3` decodifica enteros como `int` y decimales como `float64`, mientras `json.Unmarshal` usa `float64`; `aFloat64` unifica límites numéricos y `validarObjetoContraSchema` rechaza cualquier clave extra no documentada exigiendo `len(validadas) == 30` en respuestas reales.
+68. **Job `docker-smoke` sin `SIGPIPE` bajo `set -euo pipefail` y prueba de `SIGTERM` en `.github/workflows/ci.yml`**: guardar salidas en `HEALTH_BODY`/`READY_BODY`/`CONTAINER_LOGS` antes de `grep -Fq` evita fallos `141`, y omitir `--rm` (limpiando con `trap`) permite comprobar `docker wait == 0` y el log de apagado limpio tras `docker stop`; su corrida real queda en `ubuntu-latest` al no haber daemon Docker activo localmente en Windows.
 
 ## 7. Convenciones de entrega
 

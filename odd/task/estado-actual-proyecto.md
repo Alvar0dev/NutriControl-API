@@ -69,6 +69,8 @@ S3: "Crea el archivo `odd/task/<feature>.md` para documentar la funcionalidad o 
 | T48 | S1 | inline | done | `2908c31` feat: agregar endpoint GET /ready y sonda ReadinessChecker |
 | T49 | S1 | inline | done | `1d26bf6` docs: agregar contrato estático OpenAPI 3.0.3 en docs/openapi.yaml |
 | T50 | S1 | inline | done | `ff605f4` test: agregar validación automatizada de paridad OpenAPI 3.0.3 contra router Echo |
+| T51 | S1 | inline | done | `891abe4` test: validar payloads y cabeceras HTTP reales contra schemas de openapi.yaml |
+| T52 | S1 | inline | done | `549e97d` ci: agregar job docker-smoke para validar contenedor Distroless y graceful shutdown |
 
 ## Log
 
@@ -347,6 +349,16 @@ L57: [asistente] Verificada corrida CI `47847782005` (`v1.0.29`, `eaf406f`) en v
 L58: [usuario] "Guarda todo el proceso en la documentacion con todas las dificultades encontradas y el porque se ha construido asi, commitealo y pushealo. y plantea el estado y los todo para mañana continuar con el proyecto."
 L58: [asistente] Documentación consolidada con todas las dificultades y decisiones de diseño v1.0.30 (promoción solo-test de `go.yaml.in/yaml/v3` sin tocar `go.sum` ni binario productivo, derivación dinámica de `Skipper` vía `detectarRutasPublicasAuth`, rechazo de `map[any]any` y preservación de `:param` en Echo, más ejecución automática en CI sin cambios al workflow) en `docs/CHANGELOG.md`, `PROJECT_INDEX.md` (2, 6, 6.32 y 6.33), `AGENTS.md`, `docs/arquitectura-y-defensa.md`, `plan.md`, `odd/task/estado-actual-proyecto.md` y `todo`.
 - Planteado el estado actual y los TODOs para mañana (Opción 1: evolución a `JWT` con `golang-jwt/jwt/v5` si entran usuarios/roles; Opción 2: cuotas distribuidas Redis/Cloud Armor o índices compuestos en Firestore para `SearchPacientes`; Opción 3: validación de esquema OpenAPI completo o smoke test de arranque/despliegue con `env` de producción).
+
+L59: [usuario] "haz los todo de hoy" → aclaración "3" (Opción 3: payloads JSON reales vs `docs/openapi.yaml` + smoke test Docker en CI)
+L59: [asistente] Verificada corrida CI `48282790390` (`v1.0.30`, `6531606`) en verde (`1m33s` con `-race -cover`) e implementada `RED → GREEN` la Opción 3 (`v1.0.31`, commits `891abe4` y `549e97d`, `Risk: item 5` y `item 6`):
+- `openapi_test.go` (`891abe4`): agregados `TestValidarSchemaJSONErrores` (`8` subtests) y `TestOpenAPIRespuestasHandlersContraSchemas` validando respuestas reales de las `30` operaciones (`validadas == 30`, incluyendo `200`/`201`/`204`/`400`/`401`/`404`/`413`/`429` + `Retry-After`/`503` con `repoReadyFailingContrato`, `text/plain` y `text/csv` + `Content-Disposition`), normalización numérica `aFloat64` (`int`/`int64`/`float64`) y rechazo de propiedades extra.
+- `.github/workflows/ci.yml` (`549e97d`): agregado job `docker-smoke` (`needs: test`, `actions/checkout@v7` en `ubuntu-latest`) con build de `Dockerfile`, arranque mock + `API_KEY`, smoke `/health`, `/ready`, `401`/`200`/`201`, `docker stop -t 5`, `docker wait == 0` y log `"servidor detenido correctamente"` evitando `SIGPIPE` con variables intermedias.
+- Auditoría independiente read-only `PASS`, sintaxis YAML de `ci.yml` validada en scratch (`CI YAML PASS: jobs=2`), `go vet ./...`, `go build ./...` y `go test -cover -count=1 ./...` verdes (`146` tests top-level: `77.6%` / `88.7%` / `[no statements]` / `90.7%`). Docker daemon no activo en Windows local, por lo que `docker-smoke` queda pendiente de su primera ejecución real en CI tras el push.
+
+L60: [usuario] "Guarda todo el proceso en la documentacion con todas las dificultades encontradas y el porque se ha construido asi, commitealo y pushealo. y plantea el estado y los todo para mañana continuar con el proyecto."
+L60: [asistente] Documentación consolidada con todas las dificultades y decisiones de diseño v1.0.31 (`aFloat64` y rechazo de claves extra en `openapi_test.go`, garantía `validadas == 30` con `repoReadyFailingContrato`, mitigación `SIGPIPE` y verificación `docker wait`/`SIGTERM` en `ci.yml`, más verificación offline de YAML por falta de Docker daemon local) en `docs/CHANGELOG.md`, `PROJECT_INDEX.md` (2, 6, 6.33 y 6.34), `AGENTS.md`, `docs/arquitectura-y-defensa.md`, `plan.md`, `odd/task/estado-actual-proyecto.md` y `todo`.
+- Planteado el estado actual y los TODOs para mañana (1.º verificar corrida `docker-smoke` en CI tras el push; Opción 1: evolución a `JWT` con `golang-jwt/jwt/v5` si entran usuarios/roles; Opción 2: cuotas distribuidas Redis/Cloud Armor o índices compuestos en Firestore para `SearchPacientes`).
 
 
 
