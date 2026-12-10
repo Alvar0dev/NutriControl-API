@@ -1,16 +1,23 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
@@ -743,4 +750,508 @@ paths:
 			assert.Contains(t, err.Error(), tc.errSubstr)
 		})
 	}
+}
+
+type repoReadyFailingContrato struct {
+	*firestore.MockPacienteRepository
+}
+
+func (r *repoReadyFailingContrato) Ping(context.Context) error {
+	return errors.New("firestore unreachable")
+}
+
+func aFloat64(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	default:
+		return 0, false
+	}
+}
+
+func resolverSchema(root any, schemaRaw map[string]any) (map[string]any, error) {
+	actual := schemaRaw
+	for i := 0; i < 16; i++ {
+		refStr, tieneRef := actual["$ref"].(string)
+		if !tieneRef {
+			return actual, nil
+		}
+		resuelto, ok := resolverPunteroJSON(root, refStr)
+		if !ok {
+			return nil, fmt.Errorf("$ref sin resolver %q", refStr)
+		}
+		siguiente, okMap := resuelto.(map[string]any)
+		if !okMap {
+			return nil, fmt.Errorf("$ref %q no apunta a objeto schema", refStr)
+		}
+		actual = siguiente
+	}
+	return nil, fmt.Errorf("ciclo en $ref de schema")
+}
+
+func validarNumeroContraSchema(schema map[string]any, val float64, ruta string, soloEntero bool) error {
+	if math.IsNaN(val) || math.IsInf(val, 0) {
+		return fmt.Errorf("%s: número inválido %v", ruta, val)
+	}
+	if soloEntero && math.Trunc(val) != val {
+		return fmt.Errorf("%s: se esperaba entero, recibido %v", ruta, val)
+	}
+	if minVal, ok := aFloat64(schema["minimum"]); ok {
+		exMin, _ := schema["exclusiveMinimum"].(bool)
+		if exMin && val <= minVal {
+			return fmt.Errorf("%s: valor %v debe ser > %v", ruta, val, minVal)
+		}
+		if !exMin && val < minVal {
+			return fmt.Errorf("%s: valor %v debe ser >= %v", ruta, val, minVal)
+		}
+	}
+	if maxVal, ok := aFloat64(schema["maximum"]); ok {
+		exMax, _ := schema["exclusiveMaximum"].(bool)
+		if exMax && val >= maxVal {
+			return fmt.Errorf("%s: valor %v debe ser < %v", ruta, val, maxVal)
+		}
+		if !exMax && val > maxVal {
+			return fmt.Errorf("%s: valor %v debe ser <= %v", ruta, val, maxVal)
+		}
+	}
+	return nil
+}
+
+func validarValorEnEnum(enumList []any, valor any, ruta string) error {
+	for _, permitido := range enumList {
+		if numVal, okV := aFloat64(valor); okV {
+			if numPerm, okP := aFloat64(permitido); okP && numVal == numPerm {
+				return nil
+			}
+		} else if fmt.Sprintf("%v", valor) == fmt.Sprintf("%v", permitido) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s: valor %v fuera de enum %v", ruta, valor, enumList)
+}
+
+func validarObjetoContraSchema(root any, schema map[string]any, valor any, rutaJSON string) error {
+	obj, ok := valor.(map[string]any)
+	if !ok {
+		return fmt.Errorf("%s: se esperaba objeto JSON, recibido %T", rutaJSON, valor)
+	}
+	if reqRaw, okReq := schema["required"].([]any); okReq {
+		for _, campoRaw := range reqRaw {
+			campo, _ := campoRaw.(string)
+			if _, existe := obj[campo]; !existe {
+				return fmt.Errorf("%s: falta campo requerido %q", rutaJSON, campo)
+			}
+		}
+	}
+	props, okProps := schema["properties"].(map[string]any)
+	if !okProps {
+		return nil
+	}
+	for clave, propVal := range obj {
+		propSchemaAny, existe := props[clave]
+		if !existe {
+			return fmt.Errorf("%s: propiedad %q no declarada en schema OpenAPI", rutaJSON, clave)
+		}
+		propSchema, okMap := propSchemaAny.(map[string]any)
+		if !okMap {
+			return fmt.Errorf("%s.%s: definición de propiedad inválida", rutaJSON, clave)
+		}
+		if err := validarValorContraSchema(root, propSchema, propVal, rutaJSON+"."+clave); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validarValorContraSchema(root any, schemaRaw map[string]any, valor any, rutaJSON string) error {
+	schema, err := resolverSchema(root, schemaRaw)
+	if err != nil {
+		return fmt.Errorf("%s: %w", rutaJSON, err)
+	}
+	if enumList, okEnum := schema["enum"].([]any); okEnum {
+		if err := validarValorEnEnum(enumList, valor, rutaJSON); err != nil {
+			return err
+		}
+	}
+	tipo, _ := schema["type"].(string)
+	switch tipo {
+	case "object":
+		return validarObjetoContraSchema(root, schema, valor, rutaJSON)
+	case "array":
+		arr, ok := valor.([]any)
+		if !ok {
+			return fmt.Errorf("%s: se esperaba arreglo JSON, recibido %T", rutaJSON, valor)
+		}
+		itemSchema, okItem := schema["items"].(map[string]any)
+		if !okItem {
+			return nil
+		}
+		for i, elem := range arr {
+			if err := validarValorContraSchema(root, itemSchema, elem, fmt.Sprintf("%s[%d]", rutaJSON, i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "string":
+		s, ok := valor.(string)
+		if !ok {
+			return fmt.Errorf("%s: se esperaba string, recibido %T", rutaJSON, valor)
+		}
+		if schema["format"] == "date-time" {
+			if _, err := time.Parse(time.RFC3339Nano, s); err != nil {
+				return fmt.Errorf("%s: fecha %q no cumple RFC3339: %w", rutaJSON, s, err)
+			}
+		}
+		return nil
+	case "integer", "number":
+		num, ok := aFloat64(valor)
+		if !ok {
+			return fmt.Errorf("%s: se esperaba número JSON, recibido %T", rutaJSON, valor)
+		}
+		return validarNumeroContraSchema(schema, num, rutaJSON, tipo == "integer")
+	case "boolean":
+		if _, ok := valor.(bool); !ok {
+			return fmt.Errorf("%s: se esperaba boolean, recibido %T", rutaJSON, valor)
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+func validarRespuestaHTTPContraOpenAPI(t *testing.T, doc map[string]any, metodo, openAPIPath string, rec *httptest.ResponseRecorder) {
+	t.Helper()
+
+	pathsMap, ok := doc["paths"].(map[string]any)
+	require.True(t, ok)
+	pathItem, ok := pathsMap[openAPIPath].(map[string]any)
+	require.True(t, ok, "path %s no existe en OpenAPI", openAPIPath)
+	opMap, ok := pathItem[strings.ToLower(metodo)].(map[string]any)
+	require.True(t, ok, "operacion %s %s no existe en OpenAPI", metodo, openAPIPath)
+	responsesMap, ok := opMap["responses"].(map[string]any)
+	require.True(t, ok)
+
+	respRaw, ok := responsesMap[strconv.Itoa(rec.Code)].(map[string]any)
+	require.True(t, ok, "status %d no documentado para %s %s", rec.Code, metodo, openAPIPath)
+
+	if refStr, okRef := respRaw["$ref"].(string); okRef {
+		resuelto, okPtr := resolverPunteroJSON(doc, refStr)
+		require.True(t, okPtr, "$ref %q sin resolver", refStr)
+		respRaw, ok = resuelto.(map[string]any)
+		require.True(t, ok)
+	}
+
+	if headersMap, ok := respRaw["headers"].(map[string]any); ok {
+		for hdrName := range headersMap {
+			assert.NotEmpty(t, rec.Header().Get(hdrName), "falta cabecera %s en %s %s (%d)", hdrName, metodo, openAPIPath, rec.Code)
+		}
+	}
+
+	contentMap, tieneContent := respRaw["content"].(map[string]any)
+	if !tieneContent {
+		assert.Empty(t, bytes.TrimSpace(rec.Body.Bytes()), "se esperaba cuerpo vacio en %s %s (%d)", metodo, openAPIPath, rec.Code)
+		return
+	}
+
+	if jsonContent, ok := contentMap["application/json"].(map[string]any); ok {
+		assert.Contains(t, rec.Header().Get(echo.HeaderContentType), "application/json", "Content-Type en %s %s (%d)", metodo, openAPIPath, rec.Code)
+		schemaMap, okSchema := jsonContent["schema"].(map[string]any)
+		require.True(t, okSchema, "falta schema JSON en %s %s (%d)", metodo, openAPIPath, rec.Code)
+
+		var payload any
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload), "JSON invalido en %s %s (%d): %s", metodo, openAPIPath, rec.Code, rec.Body.String())
+		require.NoError(t, validarValorContraSchema(doc, schemaMap, payload, fmt.Sprintf("%s %s (%d)", metodo, openAPIPath, rec.Code)))
+		return
+	}
+
+	for mediaType := range contentMap {
+		assert.Contains(t, rec.Header().Get(echo.HeaderContentType), mediaType, "Content-Type en %s %s (%d)", metodo, openAPIPath, rec.Code)
+	}
+}
+
+func TestValidarSchemaJSONErrores(t *testing.T) {
+	spec := map[string]any{
+		"components": map[string]any{
+			"schemas": map[string]any{
+				"PacienteTest": map[string]any{
+					"type":     "object",
+					"required": []any{"nombre", "edad", "peso", "estado", "fecha"},
+					"properties": map[string]any{
+						"nombre": map[string]any{"type": "string"},
+						"edad":   map[string]any{"type": "integer", "minimum": 1, "maximum": 120},
+						"peso":   map[string]any{"type": "number", "minimum": 0, "exclusiveMinimum": true},
+						"estado": map[string]any{"type": "string", "enum": []any{"Normal", "Obesidad"}},
+						"fecha":  map[string]any{"type": "string", "format": "date-time"},
+						"notas":  map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 0}},
+					},
+				},
+			},
+		},
+	}
+	ref := map[string]any{"$ref": "#/components/schemas/PacienteTest"}
+
+	t.Run("objeto valido cumple schema", func(t *testing.T) {
+		val := map[string]any{
+			"nombre": "Ana",
+			"edad":   float64(30),
+			"peso":   float64(64.5),
+			"estado": "Normal",
+			"fecha":  "2026-12-10T10:00:00Z",
+		}
+		require.NoError(t, validarValorContraSchema(spec, ref, val, "$"))
+	})
+
+	casos := []struct {
+		name      string
+		valor     any
+		errSubstr string
+	}{
+		{
+			name:      "falta campo requerido",
+			valor:     map[string]any{"nombre": "Ana", "edad": float64(30), "peso": float64(64.5), "estado": "Normal"},
+			errSubstr: "requerido",
+		},
+		{
+			name:      "propiedad extra no declarada en openapi",
+			valor:     map[string]any{"nombre": "Ana", "edad": float64(30), "peso": float64(64.5), "estado": "Normal", "fecha": "2026-12-10T10:00:00Z", "extra": 1},
+			errSubstr: "no declarada",
+		},
+		{
+			name:      "decimal en campo integer",
+			valor:     map[string]any{"nombre": "Ana", "edad": float64(30.5), "peso": float64(64.5), "estado": "Normal", "fecha": "2026-12-10T10:00:00Z"},
+			errSubstr: "entero",
+		},
+		{
+			name:      "exclusiveMinimum violado con cero",
+			valor:     map[string]any{"nombre": "Ana", "edad": float64(30), "peso": float64(0), "estado": "Normal", "fecha": "2026-12-10T10:00:00Z"},
+			errSubstr: ">",
+		},
+		{
+			name:      "enum no permitido",
+			valor:     map[string]any{"nombre": "Ana", "edad": float64(30), "peso": float64(60), "estado": "Otro", "fecha": "2026-12-10T10:00:00Z"},
+			errSubstr: "enum",
+		},
+		{
+			name:      "formato date-time invalido",
+			valor:     map[string]any{"nombre": "Ana", "edad": float64(30), "peso": float64(60), "estado": "Normal", "fecha": "no-es-fecha"},
+			errSubstr: "RFC3339",
+		},
+		{
+			name:      "elemento invalido en arreglo",
+			valor:     map[string]any{"nombre": "Ana", "edad": float64(30), "peso": float64(60), "estado": "Normal", "fecha": "2026-12-10T10:00:00Z", "notas": []any{float64(1), float64(-2)}},
+			errSubstr: ">=",
+		},
+	}
+
+	for _, tc := range casos {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validarValorContraSchema(spec, ref, tc.valor, "$")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.errSubstr)
+		})
+	}
+}
+
+func TestOpenAPIRespuestasHandlersContraSchemas(t *testing.T) {
+	specRaw, err := os.ReadFile(filepath.Join("docs", "openapi.yaml"))
+	require.NoError(t, err)
+
+	var doc map[string]any
+	require.NoError(t, yaml.Unmarshal(specRaw, &doc))
+
+	repo := firestore.NewMockPacienteRepository()
+	e := newEchoWithConfig(repo, serverConfig{
+		Addr:      ":8080",
+		BodyLimit: "1K",
+		APIKey:    "clave-contrato-schema",
+		Logger:    newStructuredLogger(io.Discard),
+	})
+
+	doReq := func(t *testing.T, targetEcho *echo.Echo, method, reqPath, body string, headers map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		var bodyReader io.Reader
+		if body != "" {
+			bodyReader = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, reqPath, bodyReader)
+		if body != "" {
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		targetEcho.ServeHTTP(rec, req)
+		return rec
+	}
+
+	authHdr := map[string]string{"Authorization": "Bearer clave-contrato-schema"}
+	validadas := make(map[string]bool)
+	validarYRegistrar := func(metodo, openAPIPath string, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		validarRespuestaHTTPContraOpenAPI(t, doc, metodo, openAPIPath, rec)
+		validadas[strings.ToLower(metodo)+" "+openAPIPath] = true
+	}
+
+	// Sistema
+	rec := doReq(t, e, http.MethodGet, "/", "", nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	validarYRegistrar(http.MethodGet, "/", rec)
+
+	rec = doReq(t, e, http.MethodGet, "/health", "", nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	validarYRegistrar(http.MethodGet, "/health", rec)
+
+	rec = doReq(t, e, http.MethodGet, "/ready", "", nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	validarYRegistrar(http.MethodGet, "/ready", rec)
+
+	eNotReady := newEchoWithConfig(&repoReadyFailingContrato{MockPacienteRepository: firestore.NewMockPacienteRepository()}, serverConfig{
+		Addr:      ":8080",
+		BodyLimit: defaultBodyLimit,
+		Logger:    newStructuredLogger(io.Discard),
+	})
+	rec = doReq(t, eNotReady, http.MethodGet, "/ready", "", nil)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	validarYRegistrar(http.MethodGet, "/ready", rec)
+
+	// 401 sin API key
+	rec = doReq(t, e, http.MethodGet, "/pacientes", "", nil)
+	require.Equal(t, http.StatusUnauthorized, rec.Code)
+	validarYRegistrar(http.MethodGet, "/pacientes", rec)
+
+	// 413 BodyLimit
+	oversized := `{"nombre":"` + strings.Repeat("a", 1500) + `","edad":30,"peso":70,"porcentaje_grasa":20}`
+	rec = doReq(t, e, http.MethodPost, "/pacientes", oversized, authHdr)
+	require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+	validarYRegistrar(http.MethodPost, "/pacientes", rec)
+
+	// 429 RateLimit con Retry-After
+	eRL := newEchoWithConfig(firestore.NewMockPacienteRepository(), serverConfig{
+		Addr:           ":8080",
+		BodyLimit:      defaultBodyLimit,
+		RateLimitRPS:   1,
+		RateLimitBurst: 1,
+		Logger:         newStructuredLogger(io.Discard),
+	})
+	_ = doReq(t, eRL, http.MethodGet, "/pacientes", "", nil)
+	rec = doReq(t, eRL, http.MethodGet, "/pacientes", "", nil)
+	require.Equal(t, http.StatusTooManyRequests, rec.Code)
+	validarYRegistrar(http.MethodGet, "/pacientes", rec)
+
+	// POST /pacientes (201 y 400)
+	rec = doReq(t, e, http.MethodPost, "/pacientes", `{"nombre":"laura","edad":28,"peso":60.5,"altura":1.65,"porcentaje_grasa":21.5,"notas":"Alta"}`, authHdr)
+	require.Equal(t, http.StatusCreated, rec.Code)
+	validarYRegistrar(http.MethodPost, "/pacientes", rec)
+	var creado struct {
+		ID string `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &creado))
+	require.NotEmpty(t, creado.ID)
+
+	rec = doReq(t, e, http.MethodPost, "/pacientes", `{"nombre":"","edad":0,"peso":0,"porcentaje_grasa":120}`, authHdr)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	validarYRegistrar(http.MethodPost, "/pacientes", rec)
+
+	// POST /pacientes/batch
+	rec = doReq(t, e, http.MethodPost, "/pacientes/batch", `[{"nombre":"carlos","edad":40,"peso":82,"altura":1.80,"porcentaje_grasa":18,"notas":"Batch"}]`, authHdr)
+	require.Equal(t, http.StatusCreated, rec.Code)
+	validarYRegistrar(http.MethodPost, "/pacientes/batch", rec)
+
+	// Endpoints de consulta de pacientes
+	for _, ep := range []struct {
+		url         string
+		openAPIPath string
+	}{
+		{"/pacientes", "/pacientes"},
+		{"/pacientes/search?nombre=laura&edad_min=20&sort=altura&order=asc", "/pacientes/search"},
+		{"/pacientes/page?limit=2", "/pacientes/page"},
+		{"/pacientes/page?cursor=paciente-999&limit=2", "/pacientes/page"},
+		{"/pacientes/stats", "/pacientes/stats"},
+		{"/pacientes/reporte", "/pacientes/reporte"},
+		{"/pacientes/count", "/pacientes/count"},
+		{"/pacientes/export", "/pacientes/export"},
+		{"/pacientes/edad/28", "/pacientes/edad/{edad}"},
+		{"/pacientes/" + creado.ID, "/pacientes/{id}"},
+		{"/pacientes/" + creado.ID + "/imc", "/pacientes/{id}/imc"},
+		{"/pacientes/imc/" + creado.ID, "/pacientes/imc/{id}"},
+	} {
+		rec = doReq(t, e, http.MethodGet, ep.url, "", authHdr)
+		require.Equal(t, http.StatusOK, rec.Code, ep.url)
+		validarYRegistrar(http.MethodGet, ep.openAPIPath, rec)
+	}
+
+	// PUT y PATCH /pacientes/{id}
+	rec = doReq(t, e, http.MethodPut, "/pacientes/"+creado.ID, `{"nombre":"laura editada","edad":29,"peso":61.0,"altura":1.65,"porcentaje_grasa":21.0,"notas":"Put"}`, authHdr)
+	require.Equal(t, http.StatusOK, rec.Code)
+	validarYRegistrar(http.MethodPut, "/pacientes/{id}", rec)
+
+	rec = doReq(t, e, http.MethodPatch, "/pacientes/"+creado.ID, `{"peso":59.5}`, authHdr)
+	require.Equal(t, http.StatusOK, rec.Code)
+	validarYRegistrar(http.MethodPatch, "/pacientes/{id}", rec)
+
+	// Controles clínicos (resumen vacío, creación, listado, último, byID, PUT, PATCH, resumen con datos, export, DELETE)
+	rec = doReq(t, e, http.MethodGet, "/pacientes/"+creado.ID+"/controles/resumen", "", authHdr)
+	require.Equal(t, http.StatusOK, rec.Code)
+	validarYRegistrar(http.MethodGet, "/pacientes/{id}/controles/resumen", rec)
+
+	rec = doReq(t, e, http.MethodPost, "/pacientes/"+creado.ID+"/controles", `{"fecha":"2026-10-01T10:00:00Z","peso":61.0,"porcentaje_grasa":22.0,"notas":"Inicial"}`, authHdr)
+	require.Equal(t, http.StatusCreated, rec.Code)
+	validarYRegistrar(http.MethodPost, "/pacientes/{id}/controles", rec)
+	var ctrl struct {
+		ID string `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &ctrl))
+	require.NotEmpty(t, ctrl.ID)
+
+	for _, ep := range []struct {
+		url         string
+		openAPIPath string
+	}{
+		{"/pacientes/" + creado.ID + "/controles", "/pacientes/{id}/controles"},
+		{"/pacientes/" + creado.ID + "/controles/ultimo", "/pacientes/{id}/controles/ultimo"},
+		{"/pacientes/" + creado.ID + "/controles/" + ctrl.ID, "/pacientes/{id}/controles/{controlId}"},
+		{"/pacientes/" + creado.ID + "/controles/resumen", "/pacientes/{id}/controles/resumen"},
+		{"/pacientes/" + creado.ID + "/controles/export", "/pacientes/{id}/controles/export"},
+	} {
+		rec = doReq(t, e, http.MethodGet, ep.url, "", authHdr)
+		require.Equal(t, http.StatusOK, rec.Code, ep.url)
+		validarYRegistrar(http.MethodGet, ep.openAPIPath, rec)
+	}
+
+	rec = doReq(t, e, http.MethodPut, "/pacientes/"+creado.ID+"/controles/"+ctrl.ID, `{"peso":60.0,"porcentaje_grasa":21.5,"notas":"Put ctrl"}`, authHdr)
+	require.Equal(t, http.StatusOK, rec.Code)
+	validarYRegistrar(http.MethodPut, "/pacientes/{id}/controles/{controlId}", rec)
+
+	rec = doReq(t, e, http.MethodPatch, "/pacientes/"+creado.ID+"/controles/"+ctrl.ID, `{"peso":59.2,"notas":"Patch ctrl"}`, authHdr)
+	require.Equal(t, http.StatusOK, rec.Code)
+	validarYRegistrar(http.MethodPatch, "/pacientes/{id}/controles/{controlId}", rec)
+
+	rec = doReq(t, e, http.MethodDelete, "/pacientes/"+creado.ID+"/controles/"+ctrl.ID, "", authHdr)
+	require.Equal(t, http.StatusNoContent, rec.Code)
+	validarYRegistrar(http.MethodDelete, "/pacientes/{id}/controles/{controlId}", rec)
+
+	// 404 control eliminado
+	rec = doReq(t, e, http.MethodGet, "/pacientes/"+creado.ID+"/controles/"+ctrl.ID, "", authHdr)
+	require.Equal(t, http.StatusNotFound, rec.Code)
+	validarYRegistrar(http.MethodGet, "/pacientes/{id}/controles/{controlId}", rec)
+
+	// Soft delete, inactivos y restore
+	rec = doReq(t, e, http.MethodDelete, "/pacientes/"+creado.ID, "", authHdr)
+	require.Equal(t, http.StatusNoContent, rec.Code)
+	validarYRegistrar(http.MethodDelete, "/pacientes/{id}", rec)
+
+	rec = doReq(t, e, http.MethodGet, "/pacientes/inactivos", "", authHdr)
+	require.Equal(t, http.StatusOK, rec.Code)
+	validarYRegistrar(http.MethodGet, "/pacientes/inactivos", rec)
+
+	rec = doReq(t, e, http.MethodPost, "/pacientes/"+creado.ID+"/restore", "", authHdr)
+	require.Equal(t, http.StatusOK, rec.Code)
+	validarYRegistrar(http.MethodPost, "/pacientes/{id}/restore", rec)
+
+	assert.Len(t, validadas, 30, "todas las 30 operaciones documentadas deben validarse contra respuestas reales")
 }
