@@ -30,3 +30,49 @@ jobs:
 
       - name: Build packages
         run: go build ./...
+
+  docker-smoke:
+    name: Docker Build & Smoke Test
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build container image
+        run: docker build -t nutricontrol:ci-smoke .
+
+      - name: Run smoke test against container
+        run: |
+          set -euo pipefail
+          CID=$(docker run -d -p 18080:8080 -e NUTRICONTROL_USE_MOCK=true -e API_KEY=ci-smoke-key nutricontrol:ci-smoke)
+          cleanup() {
+            docker rm -f "$CID" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          ready=0
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18080/health >/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$ready" -ne 1 ]; then
+            docker logs "$CID" || true
+            exit 1
+          fi
+
+          HEALTH_BODY=$(curl -fsS http://127.0.0.1:18080/health)
+          printf '%s\n' "$HEALTH_BODY" | grep -Fq '"status":"ok"'
+          READY_BODY=$(curl -fsS http://127.0.0.1:18080/ready)
+          printf '%s\n' "$READY_BODY" | grep -Fq '"status":"ready"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/pacientes)" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'X-API-Key: ci-smoke-key' http://127.0.0.1:18080/pacientes)" = "200"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer ci-smoke-key' -H 'Content-Type: application/json' -d '{"nombre":"Ana Test","edad":29,"peso":62.5,"altura":1.65,"porcentaje_grasa":21.0,"notas":"Smoke"}' http://127.0.0.1:18080/pacientes)" = "201"
+
+          docker stop -t 5 "$CID" >/dev/null
+          test "$(docker wait "$CID")" = "0"
+          CONTAINER_LOGS=$(docker logs "$CID" 2>&1)
+          printf '%s\n' "$CONTAINER_LOGS" | grep -Fq "servidor detenido correctamente"
