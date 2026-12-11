@@ -1,5 +1,29 @@
 # CHANGELOG.md
 
+## Versión 1.0.32 - 2026-12-11
+
+### Agregado y modificado (`feat(auth)`)
+- **Autenticación JWT HS256 opcional (`JWT_SECRET`) y RBAC `403 Forbidden` en [`main.go`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/main.go)** (commit `cc3ff3b`):
+  - Dependencia `github.com/golang-jwt/jwt/v5 v5.4.0` en `go.mod` / `go.sum`.
+  - Nuevo campo `JWTSecret` en `serverConfig` y helper `resolveJWTSecret` (recorta espacios y emite `slog.Warn("JWT_SECRET solo contiene espacios, autenticación JWT desactivada")` si solo contiene whitespace); el log de arranque ahora registra `jwt_enabled`.
+  - Validación estricta de tokens en `parseAndValidateJWT`: exige firma `HS256` (`jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()})`), expiración obligatoria (`jwt.WithExpirationRequired()`), `sub` (`Subject`) no vacío y `role` (`viewer`, `nutricionista`, `admin`) normalizado en minúsculas sin espacios; rechaza cualquier fallo con `401 Unauthorized` (`{"error":"No autorizado"}`).
+  - **Convivencia dual `API_KEY` + `JWT_SECRET` y aislamiento de canal:** `KeyAuthWithConfig` acepta `Authorization: Bearer` y `X-API-Key` solo cuando `API_KEY` está definida, pero `isBearerCredential` restringe la validación JWT únicamente al canal `Authorization: Bearer <token>` (un JWT válido enviado por `X-API-Key` devuelve `401`). Las peticiones autenticadas con `API_KEY` reciben internamente `auth_method="api_key"`, `auth_subject="api-key"` y `auth_role="admin"`.
+  - **Control de acceso basado en roles (`canAccessMethod` + middleware RBAC antes de `BodyLimit`):** con `JWT_SECRET` activo, los roles `admin` y `nutricionista` acceden a todos los métodos, `viewer` solo a `GET` y `HEAD`, y cualquier rol desconocido recibe `403 Forbidden` (`{"error":"Acceso denegado para este rol"}`) incluso en lectura. Las denegaciones se registran en `log/slog` con evento `auth_forbidden` a nivel `WARN` (`subject` y `role`, nunca el JWT ni el secreto) y `newRequestLoggerMiddleware` clasifica también los códigos `403` como `WARN`.
+- **Contrato OpenAPI `3.0.3` y paridad en [`docs/openapi.yaml`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/docs/openapi.yaml) y [`openapi_test.go`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/openapi_test.go):**
+  - Actualizado `BearerAuth` (`bearerFormat: JWT`), aclarado en `ApiKeyHeader` que no acepta tokens JWT, aclarada la exención en `getRoot` (`API_KEY` y `JWT_SECRET`) y agregado `#/components/responses/Forbidden` (`403`) en las `27` operaciones protegidas (manteniendo `security: []` en `GET /`, `GET /health` y `GET /ready`).
+  - `TestOpenAPIContratoParidadRouter` verifica que `JWT_SECRET` comparte exactamente las mismas 3 exenciones públicas y exige `"401"` + `"403"` en todas las rutas protegidas; `TestOpenAPIRespuestasHandlersContraSchemas` valida además una respuesta real `403 Forbidden` (JWT `viewer` sobre `POST /pacientes`) frente al esquema `ErrorResponse`.
+- **Tests unitarios y de integración en [`main_test.go`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/main_test.go):**
+  - `TestResolveJWTSecret` (3 subtests) y `TestNewEchoJWTAuthYRBAC` (RBAC `viewer`/`nutricionista`/`admin`/`guest`, `HEAD /pacientes` -> `405`, precedencia RBAC antes de `BodyLimit`, ausencia de fuga de secreto/token en logs, 10 subtests de tokens inválidos/expirados/sin `exp`/`sub`/`role`/`alg: none`/`HS512`/`X-API-Key`, y convivencia dual `API_KEY` + `JWT_SECRET`).
+
+### Dificultades encontradas y por qué se construyó así
+- **Aislamiento de canal entre `Authorization: Bearer` y `X-API-Key` en `KeyAuthWithConfig`:** el callback `Validator(key string, c echo.Context)` de Echo no informa qué extractor del `KeyLookup` aportó `key`. Para evitar aceptar tokens JWT enviados por `X-API-Key` cuando `API_KEY` y `JWT_SECRET` conviven —y sin perder el respaldo de `X-API-Key` válido si `Authorization` viene inválido—, `isBearerCredential` compara `hdr[7:] == key` sobre las cabeceras `Authorization` (`Bearer ` case-insensitive) antes de llamar a `parseAndValidateJWT`.
+- **Prevención de downgrade y claims incompletos en JWT:** se fijó `jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()})` junto a `jwt.WithExpirationRequired()` y validación explícita de `sub` y `role` no vacíos tras recortar espacios, evitando tokens `alg: none`, `HS512` o sin expiración ni identidad auditable.
+- **Comportamiento de `HEAD` y orden respecto a `BodyLimit`:** en la ejecución TDD inicial `HEAD /pacientes` con rol `viewer` devolvió `405 Method Not Allowed` (porque Echo solo registra rutas `GET`), confirmando que superó tanto `KeyAuth` (`401`) como RBAC (`403`). Además, colocar el middleware RBAC antes de `BodyLimit` evita leer cuerpos grandes en memoria cuando un `viewer` intenta escribir (`403` inmediato) y mantiene el `RateLimiter` / `CORS` aplicándose uniformemente.
+
+### Verificación
+- **Verificación local y auditoría:** auditoría independiente read-only `PASS`; `go vet ./...`, `go build ./...`, `go mod verify` y `go test -cover -count=1 ./...` en verde tras la última edición (`148` tests top-level: `nutricontrol` `82.4%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`).
+- **CI v1.0.31 (`4bd5a29`) confirmado en verde:** workflow `48527573369` (`2026-12-10T10:41:11Z`, `1m12s`) con ambos jobs `Go Vet, Test (race) & Build` y `Docker Build & Smoke Test` (`docker-smoke`) en `success`.
+
 ## Versión 1.0.31 - 2026-12-10
 
 ### Validación de payloads JSON contra OpenAPI (`openapi_test.go`) y job `docker-smoke` en CI (`.github/workflows/ci.yml`)

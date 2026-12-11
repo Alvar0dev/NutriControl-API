@@ -8,6 +8,7 @@ Mapa de navegación, comandos de desarrollo y estado actual del proyecto. No ree
 
 - **Runtime:** Go 1.26.1
 - **HTTP:** `github.com/labstack/echo/v4` (router + bind + JSON)
+- **Auth:** `API_KEY` (digest SHA-256) + `github.com/golang-jwt/jwt/v5` v5.4.0 (`JWT_SECRET` HS256 opcional + RBAC `403`)
 - **Persistencia:** `cloud.google.com/go/firestore` v1.28 (Firestore real o emulador)
 - **Testing:** `github.com/stretchr/testify` (assert/require)
 - **Inyección:** manual vía argumento a handlers (no DI container).
@@ -64,11 +65,11 @@ nutricontrol/
 
 ### 3.1 Arranque — `main.go`
 
-Lee env vars: `PORT` (default `:8080`), `BODY_LIMIT` (default `"1M"`), `CORS_ALLOWED_ORIGINS` (opcional, separado por comas; desactivado por defecto), `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` (opcionales; desactivado por defecto si `RATE_LIMIT_RPS` falta o es `<= 0`, acotados a `100000`), `API_KEY` (opcional; protege todas las rutas clínicas salvo `OPTIONS`, `GET /health`, `GET /ready` y `GET /` mediante comparación SHA-256), `TRUST_PROXY` (opcional `bool`, default `false`; usa `ExtractIPDirect` o `ExtractIPFromXFFHeader` tras proxies confiables), `NUTRICONTROL_USE_MOCK=true`, `GCP_PROJECT_ID=<id>`.
+Lee env vars: `PORT` (default `:8080`), `BODY_LIMIT` (default `"1M"`), `CORS_ALLOWED_ORIGINS` (opcional, separado por comas; desactivado por defecto), `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` (opcionales; desactivado por defecto si `RATE_LIMIT_RPS` falta o es `<= 0`, acotados a `100000`), `API_KEY` (opcional; protege todas las rutas clínicas salvo `OPTIONS`, `GET /health`, `GET /ready` y `GET /` mediante comparación SHA-256), `JWT_SECRET` (opcional; habilita validación `HS256` vía `Authorization: Bearer` y RBAC `403` por rol `viewer`/`nutricionista`/`admin`, pudiendo convivir con `API_KEY`), `TRUST_PROXY` (opcional `bool`, default `false`; usa `ExtractIPDirect` o `ExtractIPFromXFFHeader` tras proxies confiables), `NUTRICONTROL_USE_MOCK=true`, `GCP_PROJECT_ID=<id>`.
 
 - Si mock → `firestore.NewMockPacienteRepository()`.
 - Si real → `firestore.NewPacienteFirestoreRepo(ctx, projectID)` (falla abiertamente si no hay credenciales GCP).
-- Construye Echo vía `loadServerConfig()` + `newEchoWithConfig(repo, cfg)` (`strictJSONSerializer{}`, `e.IPExtractor` según `TRUST_PROXY`, middlewares `RequestID` → `RequestLoggerWithConfig` (`log/slog` JSON sin query strings) → `RecoverWithConfig` → `CORSWithConfig` opcional → `RateLimiterWithConfig` opcional con `Retry-After` eximiendo `OPTIONS`/`GET /health`/`GET /ready` → `KeyAuthWithConfig` opcional eximiendo `OPTIONS`/`GET /health`/`GET /ready`/`GET /` → `BodyLimit`, `handlers.SetupRoutes(e, repo)` y `GET /`).
+- Construye Echo vía `loadServerConfig()` + `newEchoWithConfig(repo, cfg)` (`strictJSONSerializer{}`, `e.IPExtractor` según `TRUST_PROXY`, middlewares `RequestID` → `RequestLoggerWithConfig` (`log/slog` JSON sin query strings ni cabeceras auth) → `RecoverWithConfig` → `CORSWithConfig` opcional → `RateLimiterWithConfig` opcional con `Retry-After` eximiendo `OPTIONS`/`GET /health`/`GET /ready` → `KeyAuthWithConfig` opcional (`API_KEY` y/o `JWT_SECRET` eximiendo `OPTIONS`/`GET /health`/`GET /ready`/`GET /`) → RBAC `403` opcional (cuando `JWT_SECRET` está activo, con evento `auth_forbidden`) → `BodyLimit`, `handlers.SetupRoutes(e, repo)` y `GET /`).
 - Arranca `*http.Server` (`newServerWithConfig`) con timeouts explícitos (`ReadHeaderTimeout: 5s`, `ReadTimeout: 15s`, `WriteTimeout: 15s`, `IdleTimeout: 60s`) y apagado ordenado (`runServer` / `serve`) ante `SIGINT`/`SIGTERM` con timeout de `10s`.
 
 ### 3.2 Rutas (contrato API)
@@ -107,7 +108,7 @@ Lee env vars: `PORT` (default `:8080`), `BODY_LIMIT` (default `"1M"`), `CORS_ALL
 | GET | `/` | (inline echo) | — | 200 "API NutriControl Operativa" |
 
 - `{id}` proviene de `c.Param("id")`.
-- Contrato formal OpenAPI `3.0.3` disponible para clientes e integraciones externas en `docs/openapi.yaml` (`22` paths, `30` operaciones, `BearerAuth` / `ApiKeyHeader`).
+- Contrato formal OpenAPI `3.0.3` disponible para clientes e integraciones externas en `docs/openapi.yaml` (`22` paths, `30` operaciones, `BearerAuth` con `bearerFormat: JWT` o `API_KEY` / `ApiKeyHeader`, y `403 Forbidden` en las `27` operaciones protegidas).
 - Validaciones: `nombre` requerido; `edad` entre 1 y 120; `peso` mayor que 0 y menor o igual a 500; `porcentaje_grasa` entre 0 y 100; `altura` (opcional) entre 0.30 y 2.50 metros si se envía. 400 con `{"error": "..."}` si falta o es inválido.
 - El nombre se normaliza antes de guardar: se eliminan espacios sobrantes y se capitaliza la primera letra de cada palabra (`"  juan perez  "` → `"Juan Perez"`). El nombre compuesto solo por espacios se rechaza con 400 (tanto en `POST`/`PUT` como en `PATCH`).
 
@@ -205,7 +206,8 @@ go vet ./...                     # Verificación estándar
 | `CORS_ALLOWED_ORIGINS` | No | `http://localhost:3000,...` | Orígenes CORS permitidos separados por coma (desactivado si vacío). |
 | `RATE_LIMIT_RPS` | No | `15`, `2.5` | Peticiones/segundo por IP (`RateLimiterMemoryStore`, TTL `3m`, tope `100000`, emite `Retry-After` en `429`; desactivado si falta o `<= 0`). |
 | `RATE_LIMIT_BURST` | No | `30` | Ráfaga máxima por IP cuando `RATE_LIMIT_RPS > 0` (default `max(1, ceil(RATE_LIMIT_RPS))`, tope `100000`). |
-| `API_KEY` | No | `<secreto>` | Clave Bearer / `X-API-Key` que habilita autenticación HTTP en `/pacientes*` (digest `SHA-256`, desactivado si falta). |
+| `API_KEY` | No | `<secreto>` | Clave Bearer / `X-API-Key` que habilita autenticación HTTP en `/pacientes*` (digest `SHA-256`, desactivado si falta; asigna rol de servicio `admin` si convive con `JWT_SECRET`). |
+| `JWT_SECRET` | No | `<secreto HS256>` | Secreto HMAC-SHA256 que habilita validación de tokens JWT Bearer (`sub`, `role`, `exp`) y control RBAC `403` (`viewer` solo `GET`/`HEAD`; `nutricionista`/`admin` todo). |
 | `TRUST_PROXY` | No | `true`, `false` | Con `false` (default) usa `ExtractIPDirect()`; con `true` acepta `X-Forwarded-For` de proxies privados/loopback (`ExtractIPFromXFFHeader`). |
 | `NUTRICONTROL_USE_MOCK` | No | `true` | Forzar mock en memoria. |
 | `GCP_PROJECT_ID` | No | `<id>` | ID proyecto GCP para Firestore real. |
@@ -215,9 +217,9 @@ go vet ./...                     # Verificación estándar
 
 | Área | Estado |
 |------|--------|
-| Código fuente | Servidor HTTP endurecido (`main.go`: `PORT`, `BODY_LIMIT`, `CORS_ALLOWED_ORIGINS`, `RATE_LIMIT_RPS`/`RATE_LIMIT_BURST` acotados a `100000` + `Retry-After` en `429`, `API_KEY` con `SHA-256`, `TRUST_PROXY`/`e.IPExtractor`, logging JSON `log/slog` vía `RequestLoggerWithConfig`/`RecoverWithConfig`, `strictJSONSerializer`, timeouts, `graceful shutdown`), CRUD completo de pacientes (`GET/POST/PUT/PATCH/DELETE` soft delete, `restore`, `inactivos`, `PatchPaciente` con validación estricta de tipos), paginación por cursor `StartAfter` (`GetPage` y `GET /pacientes/page`) y controles clínicos (`GET/POST /pacientes/:id/controles`, `GET /pacientes/:id/controles/ultimo`, `GET/PUT/PATCH/DELETE /pacientes/:id/controles/:controlId`, `resumen` con `?desde=&hasta=`, `export`), `GET /health`, `GET /ready` (sonda `ReadinessChecker.Ping` con timeout `2s`), IMC, reporte analítico, alta masiva, búsqueda con filtros/orden/paginación, `stats`, `count`, exportación CSV con `altura`, filtro por edad y validaciones clínicas. |
-| Tests | `go test -cover -count=1 ./...` verde (146 tests top-level: `nutricontrol` 77.6%, `handlers` 88.7%, `models` [no statements], `pkg/firestore` 90.7%, cubriendo paridad 30/30 y schemas JSON reales contra `docs/openapi.yaml`). |
-| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` (`actions/checkout@v7` + `actions/setup-go@v7`, Node.js 24, `go test -race -cover -count=1 ./...` + job `docker-smoke` añadido en v1.0.31) en verde (runs `45597881616`, `45799288074`, `45982386942`, `46133299193`, `46442775688`, `46647487239`, `46864086014`, `47103824268`, `47329739598`, `47847782005` y `48282790390` en `1m33s` sin avisos Node 20). |
+| Código fuente | Servidor HTTP endurecido (`main.go`: `PORT`, `BODY_LIMIT`, `CORS_ALLOWED_ORIGINS`, `RATE_LIMIT_RPS`/`RATE_LIMIT_BURST` acotados a `100000` + `Retry-After` en `429`, `API_KEY` con `SHA-256`, `JWT_SECRET` HS256 opcional + RBAC `403`, `TRUST_PROXY`/`e.IPExtractor`, logging JSON `log/slog` vía `RequestLoggerWithConfig`/`RecoverWithConfig`, `strictJSONSerializer`, timeouts, `graceful shutdown`), CRUD completo de pacientes (`GET/POST/PUT/PATCH/DELETE` soft delete, `restore`, `inactivos`, `PatchPaciente` con validación estricta de tipos), paginación por cursor `StartAfter` (`GetPage` y `GET /pacientes/page`) y controles clínicos (`GET/POST /pacientes/:id/controles`, `GET /pacientes/:id/controles/ultimo`, `GET/PUT/PATCH/DELETE /pacientes/:id/controles/:controlId`, `resumen` con `?desde=&hasta=`, `export`), `GET /health`, `GET /ready` (sonda `ReadinessChecker.Ping` con timeout `2s`), IMC, reporte analítico, alta masiva, búsqueda con filtros/orden/paginación, `stats`, `count`, exportación CSV con `altura`, filtro por edad y validaciones clínicas. |
+| Tests | `go test -cover -count=1 ./...` verde (148 tests top-level: `nutricontrol` 82.4%, `handlers` 88.7%, `models` [no statements], `pkg/firestore` 90.7%, cubriendo paridad 30/30, schemas JSON reales y `403` contra `docs/openapi.yaml`). |
+| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` (`actions/checkout@v7` + `actions/setup-go@v7`, Node.js 24, `go test -race -cover -count=1 ./...` + job `docker-smoke`) en verde (runs `45597881616`, `45799288074`, `45982386942`, `46133299193`, `46442775688`, `46647487239`, `46864086014`, `47103824268`, `47329739598`, `47847782005`, `48282790390` y `48527573369` en `1m12s` validando también `Docker Build & Smoke Test`). |
 | Docs | `PROJECT_INDEX.md` consolidado. Contrato estático OpenAPI `3.0.3` en `docs/openapi.yaml`. `odd/task/estado-actual-proyecto.md` vigente. |
 | Seguimiento ODD | `odd/task/estado-actual-proyecto.md` vigente. `feature-c4-search.md` y `feature-b-paginacion-firestore.md` archivados en `odd/tasks/archive/`. |
 | Ignorados | `*.exe`, `*.dll`, `.atl/` vía `.gitignore` (commit `3f78f12`). |
@@ -532,10 +534,20 @@ go vet ./...                     # Verificación estándar
 - **Smoke test Docker automatizado en CI (`.github/workflows/ci.yml`)**:
   - Agregado job `docker-smoke` (`needs: test`, `actions/checkout@v7` en `ubuntu-latest`): `docker build` de `Dockerfile`, arranque en mock con `API_KEY`, comprobación `/health`, `/ready`, `401`, `200` (`X-API-Key`), `201` (`Bearer`), `docker stop -t 5`, `docker wait == 0` y log `"servidor detenido correctamente"`.
 - **Verificación y CI**:
-  - Auditoría independiente read-only `PASS`; YAML `ci.yml` validado (`CI YAML PASS: jobs=2`); `go vet ./...`, `go build ./...` y `go test -cover -count=1 ./...` verdes (`146` tests top-level: `77.6%` / `88.7%` / `[no statements]` / `90.7%`); CI `v1.0.30` run `48282790390` `PASS` (`1m33s`, `-race`). *(Ejecución runtime de `docker-smoke` queda pendiente del push al estar apagado Docker Desktop localmente).*
+  - Auditoría independiente read-only `PASS`; YAML `ci.yml` validado (`CI YAML PASS: jobs=2`); `go vet ./...`, `go build ./...` y `go test -cover -count=1 ./...` verdes (`146` tests top-level: `77.6%` / `88.7%` / `[no statements]` / `90.7%`); CI `v1.0.31` run `48527573369` `PASS` (`1m12s`, validando `-race` y `docker-smoke`).
   - Commits: `891abe4` (`test: validar payloads y cabeceras HTTP reales contra schemas de openapi.yaml`) y `549e97d` (`ci: agregar job docker-smoke para validar contenedor Distroless y graceful shutdown`).
 
-### 6.34 Dificultades acumuladas y decisiones de diseño
+### 6.34 Feature: Autenticación JWT HS256 (`JWT_SECRET`), convivencia con `API_KEY` y RBAC `403` (v1.0.32)
+- **Alcance:** evolución opcional de autenticación en `main.go` mediante `JWT_SECRET` (`github.com/golang-jwt/jwt/v5 v5.4.0`) conviviendo sin ruptura con `API_KEY`, middleware RBAC `403 Forbidden` según rol en claims y actualización del contrato OpenAPI en `docs/openapi.yaml` + `openapi_test.go`.
+- **Implementación:**
+  - `resolveJWTSecret` recorta espacios y advierte con `slog.Warn` si `JWT_SECRET` solo contiene whitespace (`jwt_enabled` agregado al log de arranque).
+  - `parseAndValidateJWT` exige `HS256` (`jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()})`), expiración (`jwt.WithExpirationRequired()`), `sub` no vacío y `role` normalizado en minúsculas; `isBearerCredential` restringe los JWT exclusivamente a `Authorization: Bearer <token>` incluso cuando `X-API-Key` también está habilitado en `KeyLookup`.
+  - Con `JWT_SECRET` activo, `canAccessMethod` permite todo a `admin` y `nutricionista`, solo `GET`/`HEAD` a `viewer` y rechaza roles desconocidos o escrituras de `viewer` con `403 Forbidden` (`{"error":"Acceso denegado para este rol"}`) y log `auth_forbidden` a nivel `WARN` (junto con `status == 403` en `newRequestLoggerMiddleware`) antes de `BodyLimit`; las peticiones con `API_KEY` asignan `auth_role="admin"`.
+  - Actualización de `BearerAuth` (`bearerFormat: JWT`), `ApiKeyHeader`, `getRoot` y `#/components/responses/Forbidden` (`403`) en las `27` operaciones protegidas de `docs/openapi.yaml`, verificados por `TestOpenAPIContratoParidadRouter` y `TestOpenAPIRespuestasHandlersContraSchemas`.
+- **Verificación:** auditoría independiente read-only `PASS`; `go vet ./...`, `go build ./...`, `go mod verify` y `go test -cover -count=1 ./...` verdes (`148` tests top-level: `nutricontrol` `82.4%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`); CI `v1.0.31` run `48527573369` `PASS`.
+- **Commit:** `cc3ff3b` (`feat(auth): agregar JWT HS256 opcional, convivencia con API_KEY y RBAC 403`).
+
+### 6.35 Dificultades acumuladas y decisiones de diseño
 
 1. **`c.Response().Body.Bytes()` no compila en Echo v4**: Echo v4 eliminó `.Body` de `*echo.Response`. En los tests se lee el cuerpo mediante `c.Response().Writer.(*httptest.ResponseRecorder).Body.Bytes()` (commit `b3754f1`).
 2. **Parámetros de ruta (`c.Param`) vacíos al invocar handlers directo en tests**: Echo v4 guarda `pnames` y `pvalues` en campos no exportados del contexto. Se creó el helper `setParam(c, key, value)` con `reflect` + `unsafe.Pointer` para inyectar parámetros en tests unitarios sin pasar por el router.
@@ -604,7 +616,12 @@ go vet ./...                     # Verificación estándar
 65. **Derivación dinámica del `Skipper` de `API_KEY` en `openapi_test.go`**: `detectarRutasPublicasAuth` prueba `newEchoWithConfig` con `APIKey` activa (`Logger: newStructuredLogger(io.Discard)`) en lugar de duplicar manualmente una lista de rutas públicas, evitando desincronización si cambia `main.go`.
 66. **Rechazo de claves YAML no-string (`map[any]any`) y resguardo de `:param` en Echo**: `validarNodosOpenAPI` detecta claves sin comillas (p. ej. `200:` en `responses:`) que pasarían por `map[any]any`, y `extraerRutasRouter` falla si alguna ruta parametrizada se registra solo como `{param}` literal sin formato `:param`.
 67. **Normalización numérica `YAML` vs `JSON` (`aFloat64`) y validación estricta `30/30` en `openapi_test.go`**: `yaml.v3` decodifica enteros como `int` y decimales como `float64`, mientras `json.Unmarshal` usa `float64`; `aFloat64` unifica límites numéricos y `validarObjetoContraSchema` rechaza cualquier clave extra no documentada exigiendo `len(validadas) == 30` en respuestas reales.
-68. **Job `docker-smoke` sin `SIGPIPE` bajo `set -euo pipefail` y prueba de `SIGTERM` en `.github/workflows/ci.yml`**: guardar salidas en `HEALTH_BODY`/`READY_BODY`/`CONTAINER_LOGS` antes de `grep -Fq` evita fallos `141`, y omitir `--rm` (limpiando con `trap`) permite comprobar `docker wait == 0` y el log de apagado limpio tras `docker stop`; su corrida real queda en `ubuntu-latest` al no haber daemon Docker activo localmente en Windows.
+68. **Job `docker-smoke` sin `SIGPIPE` bajo `set -euo pipefail` y prueba de `SIGTERM` en `.github/workflows/ci.yml`**: guardar salidas en `HEALTH_BODY`/`READY_BODY`/`CONTAINER_LOGS` antes de `grep -Fq` evita fallos `141`, y omitir `--rm` (limpiando con `trap`) permite comprobar `docker wait == 0` y el log de apagado limpio tras `docker stop`; en v1.0.31 (`4bd5a29`) superó CI real en `ubuntu-latest` (run `48527573369` en `1m12s`).
+69. **Aislamiento de canal entre `Authorization: Bearer` y `X-API-Key` en `KeyAuthWithConfig`**: `Validator(key, c)` recibe el valor extraído sin indicar el header origen; `isBearerCredential` verifica las cabeceras `Authorization` (`Bearer ` case-insensitive) para rechazar JWTs enviados en `X-API-Key` manteniendo la compatibilidad dual cuando coexisten `API_KEY` y `JWT_SECRET`.
+70. **Restricción estricta de algoritmo y claims en `parseAndValidateJWT`**: fijar `jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()})`, `jwt.WithExpirationRequired()` y exigir `sub` y `role` no vacíos impide ataques `alg: none`, sustitución de algoritmo (`HS512`) y tokens anónimos sin trazabilidad.
+71. **Precedencia de RBAC antes de `BodyLimit` y semántica `HEAD` en Echo**: ubicar el middleware RBAC entre `KeyAuth` y `BodyLimit` evita leer cuerpos grandes antes de devolver `403`, y la prueba `HEAD /pacientes` con `viewer` devuelve `405` (tras superar `401` y `403`) porque Echo registra solo `GET`.
+72. **Observabilidad `WARN` para `403` sin fuga de tokens ni secretos**: `newRequestLoggerMiddleware` clasifica `status == 403` como `WARN`, mientras `auth_forbidden` registra únicamente `subject` y `role` extraídos de claims verificados.
+73. **Paridad `403 Forbidden` obligatoria en las `27` rutas protegidas de OpenAPI**: `TestOpenAPIContratoParidadRouter` comprueba las mismas exenciones públicas con `JWTSecret` y exige `"401"` + `"403"` en cada operación no pública, validado además en runtime real dentro de `TestOpenAPIRespuestasHandlersContraSchemas`.
 
 ## 7. Convenciones de entrega
 
