@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
 	"github.com/labstack/gommon/bytes"
@@ -40,7 +41,20 @@ const (
 	writeTimeout         = 15 * time.Second
 	idleTimeout          = 60 * time.Second
 	shutdownTimeout      = 10 * time.Second
+
+	roleViewer        = "viewer"
+	roleNutricionista = "nutricionista"
+	roleAdmin         = "admin"
+
+	contextKeySubject    = "auth_subject"
+	contextKeyRole       = "auth_role"
+	contextKeyAuthMethod = "auth_method"
 )
+
+type nutricontrolClaims struct {
+	Role string `json:"role"`
+	jwt.RegisteredClaims
+}
 
 type serverConfig struct {
 	Addr               string
@@ -49,6 +63,7 @@ type serverConfig struct {
 	RateLimitRPS       float64
 	RateLimitBurst     int
 	APIKey             string
+	JWTSecret          string
 	TrustProxy         bool
 	Logger             *slog.Logger
 }
@@ -182,6 +197,65 @@ func resolveAPIKey(apiKeyEnv string) string {
 	return key
 }
 
+// resolveJWTSecret normaliza JWT_SECRET recortando espacios y advierte si solo contiene espacios.
+func resolveJWTSecret(secretEnv string) string {
+	secret := strings.TrimSpace(secretEnv)
+	if secret == "" && secretEnv != "" {
+		slog.Warn("JWT_SECRET solo contiene espacios, autenticación JWT desactivada")
+	}
+	return secret
+}
+
+func isPublicAuthExempt(c echo.Context) bool {
+	if c.Request().Method == http.MethodOptions {
+		return true
+	}
+	return c.Request().Method == http.MethodGet && (c.Path() == "/health" || c.Path() == "/ready" || c.Path() == "/")
+}
+
+func isBearerCredential(c echo.Context, key string) bool {
+	for _, hdr := range c.Request().Header.Values(echo.HeaderAuthorization) {
+		if len(hdr) >= 7 && strings.EqualFold(hdr[:7], "Bearer ") && hdr[7:] == key {
+			return true
+		}
+	}
+	return false
+}
+
+func parseAndValidateJWT(tokenStr string, secret []byte) (*nutricontrolClaims, error) {
+	if len(secret) == 0 {
+		return nil, errors.New("jwt secret vacío")
+	}
+	claims := new(nutricontrolClaims)
+	token, err := jwt.ParseWithClaims(
+		tokenStr,
+		claims,
+		func(t *jwt.Token) (any, error) { return secret, nil },
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithExpirationRequired(),
+	)
+	if err != nil || !token.Valid {
+		return nil, errors.New("jwt inválido")
+	}
+	claims.Subject = strings.TrimSpace(claims.Subject)
+	claims.Role = strings.ToLower(strings.TrimSpace(claims.Role))
+	if claims.Subject == "" || claims.Role == "" {
+		return nil, errors.New("claims obligatorios ausentes")
+	}
+	return claims, nil
+}
+
+func canAccessMethod(role, httpMethod string) bool {
+	switch role {
+	case roleAdmin, roleNutricionista:
+		return true
+	case roleViewer:
+		return httpMethod == http.MethodGet || httpMethod == http.MethodHead
+	default:
+		return false
+	}
+}
+
 // resolveTrustProxy interpreta TRUST_PROXY de forma segura; valores vacíos o inválidos devuelven false
 // para evitar aceptar cabeceras X-Forwarded-For sin proxy inverso de confianza delante.
 func resolveTrustProxy(trustProxyEnv string) bool {
@@ -213,6 +287,7 @@ func loadServerConfig() serverConfig {
 		RateLimitRPS:       rps,
 		RateLimitBurst:     burst,
 		APIKey:             resolveAPIKey(os.Getenv("API_KEY")),
+		JWTSecret:          resolveJWTSecret(os.Getenv("JWT_SECRET")),
 		TrustProxy:         resolveTrustProxy(os.Getenv("TRUST_PROXY")),
 	}
 }
@@ -251,7 +326,7 @@ func newRequestLoggerMiddleware(logger *slog.Logger) echo.MiddlewareFunc {
 			level := slog.LevelInfo
 			if v.Status >= http.StatusInternalServerError || (v.Error != nil && v.Status < http.StatusBadRequest) {
 				level = slog.LevelError
-			} else if v.Status == http.StatusTooManyRequests || v.Status == http.StatusUnauthorized {
+			} else if v.Status == http.StatusTooManyRequests || v.Status == http.StatusUnauthorized || v.Status == http.StatusForbidden {
 				level = slog.LevelWarn
 			}
 			attrs := []slog.Attr{
@@ -348,20 +423,42 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 			},
 		}))
 	}
-	if apiKey := strings.TrimSpace(cfg.APIKey); apiKey != "" {
-		expectedKeyHash := sha256.Sum256([]byte(apiKey))
+	apiKey := strings.TrimSpace(cfg.APIKey)
+	jwtSecret := strings.TrimSpace(cfg.JWTSecret)
+	if apiKey != "" || jwtSecret != "" {
+		var expectedKeyHash [32]byte
+		if apiKey != "" {
+			expectedKeyHash = sha256.Sum256([]byte(apiKey))
+		}
+		jwtSecretBytes := []byte(jwtSecret)
+		keyLookup := "header:" + echo.HeaderAuthorization
+		if apiKey != "" {
+			keyLookup += ",header:X-API-Key"
+		}
 		e.Use(middleware.KeyAuthWithConfig(middleware.KeyAuthConfig{
-			Skipper: func(c echo.Context) bool {
-				if c.Request().Method == http.MethodOptions {
-					return true
-				}
-				return c.Request().Method == http.MethodGet && (c.Path() == "/health" || c.Path() == "/ready" || c.Path() == "/")
-			},
-			KeyLookup:  "header:" + echo.HeaderAuthorization + ",header:X-API-Key",
+			Skipper:    isPublicAuthExempt,
+			KeyLookup:  keyLookup,
 			AuthScheme: "Bearer",
 			Validator: func(key string, c echo.Context) (bool, error) {
-				providedKeyHash := sha256.Sum256([]byte(key))
-				return subtle.ConstantTimeCompare(providedKeyHash[:], expectedKeyHash[:]) == 1, nil
+				if apiKey != "" {
+					providedKeyHash := sha256.Sum256([]byte(key))
+					if subtle.ConstantTimeCompare(providedKeyHash[:], expectedKeyHash[:]) == 1 {
+						c.Set(contextKeyAuthMethod, "api_key")
+						c.Set(contextKeySubject, "api-key")
+						c.Set(contextKeyRole, roleAdmin)
+						return true, nil
+					}
+				}
+				if len(jwtSecretBytes) > 0 && isBearerCredential(c, key) {
+					claims, err := parseAndValidateJWT(key, jwtSecretBytes)
+					if err == nil {
+						c.Set(contextKeyAuthMethod, "jwt")
+						c.Set(contextKeySubject, claims.Subject)
+						c.Set(contextKeyRole, claims.Role)
+						return true, nil
+					}
+				}
+				return false, nil
 			},
 			ErrorHandler: func(err error, c echo.Context) error {
 				logger.Warn("auth_unauthorized",
@@ -376,6 +473,35 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 				})
 			},
 		}))
+	}
+	if jwtSecret != "" {
+		e.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
+			return func(c echo.Context) error {
+				if isPublicAuthExempt(c) {
+					return next(c)
+				}
+				if method, _ := c.Get(contextKeyAuthMethod).(string); method == "api_key" {
+					return next(c)
+				}
+				role, _ := c.Get(contextKeyRole).(string)
+				if canAccessMethod(role, c.Request().Method) {
+					return next(c)
+				}
+				sub, _ := c.Get(contextKeySubject).(string)
+				logger.Warn("auth_forbidden",
+					slog.String("remote_ip", c.RealIP()),
+					slog.String("method", c.Request().Method),
+					slog.String("path", c.Request().URL.Path),
+					slog.String("route", c.Path()),
+					slog.String("request_id", c.Response().Header().Get(echo.HeaderXRequestID)),
+					slog.String("subject", sub),
+					slog.String("role", role),
+				)
+				return echo.NewHTTPError(http.StatusForbidden, map[string]string{
+					"error": "Acceso denegado para este rol",
+				})
+			}
+		})
 	}
 	e.Use(middleware.BodyLimit(resolveBodyLimit(cfg.BodyLimit)))
 
@@ -499,6 +625,7 @@ func main() {
 		slog.Float64("rate_limit_rps", cfg.RateLimitRPS),
 		slog.Int("rate_limit_burst", cfg.RateLimitBurst),
 		slog.Bool("auth_enabled", cfg.APIKey != ""),
+		slog.Bool("jwt_enabled", cfg.JWTSecret != ""),
 		slog.Bool("trust_proxy", cfg.TrustProxy),
 	)
 	if err := runServer(ctx, srv, shutdownTimeout); err != nil {

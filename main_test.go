@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -174,6 +175,7 @@ func TestLoadServerConfig(t *testing.T) {
 	t.Setenv("RATE_LIMIT_RPS", "15")
 	t.Setenv("RATE_LIMIT_BURST", "30")
 	t.Setenv("API_KEY", "  secret-test-key  ")
+	t.Setenv("JWT_SECRET", "  jwt-super-secret-key-32bytes!!  ")
 	t.Setenv("TRUST_PROXY", "true")
 
 	cfg := loadServerConfig()
@@ -183,6 +185,7 @@ func TestLoadServerConfig(t *testing.T) {
 	assert.Equal(t, 15.0, cfg.RateLimitRPS)
 	assert.Equal(t, 30, cfg.RateLimitBurst)
 	assert.Equal(t, "secret-test-key", cfg.APIKey)
+	assert.Equal(t, "jwt-super-secret-key-32bytes!!", cfg.JWTSecret)
 	assert.True(t, cfg.TrustProxy)
 	assert.False(t, defaultServerConfig("").TrustProxy)
 }
@@ -247,6 +250,24 @@ func TestResolveAPIKey(t *testing.T) {
 	for _, tc := range casos {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.expected, resolveAPIKey(tc.envVal))
+		})
+	}
+}
+
+func TestResolveJWTSecret(t *testing.T) {
+	casos := []struct {
+		name     string
+		envVal   string
+		expected string
+	}{
+		{name: "vacio desactiva jwt", envVal: "", expected: ""},
+		{name: "solo espacios desactiva jwt", envVal: "   \t ", expected: ""},
+		{name: "recorta espacios alrededor", envVal: " mi-secreto-jwt-largo ", expected: "mi-secreto-jwt-largo"},
+	}
+
+	for _, tc := range casos {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, resolveJWTSecret(tc.envVal))
 		})
 	}
 }
@@ -1024,6 +1045,224 @@ func TestNewEchoReadyCheck503YLogging(t *testing.T) {
 	assert.Equal(t, "/ready", logEntry["path"])
 	assert.Equal(t, float64(http.StatusServiceUnavailable), logEntry["status"])
 	assert.Equal(t, "req-ready-503", logEntry["request_id"])
+}
+
+func firmarJWTTest(t *testing.T, secret string, method jwt.SigningMethod, sub, role string, exp *time.Time) string {
+	t.Helper()
+	claims := jwt.MapClaims{}
+	if sub != "" {
+		claims["sub"] = sub
+	}
+	if role != "" {
+		claims["role"] = role
+	}
+	if exp != nil {
+		claims["exp"] = jwt.NewNumericDate(*exp)
+	}
+	tok := jwt.NewWithClaims(method, claims)
+	if method == jwt.SigningMethodNone {
+		signed, err := tok.SignedString(jwt.UnsafeAllowNoneSignatureType)
+		require.NoError(t, err)
+		return signed
+	}
+	signed, err := tok.SignedString([]byte(secret))
+	require.NoError(t, err)
+	return signed
+}
+
+func TestNewEchoJWTAuthYRBAC(t *testing.T) {
+	const (
+		jwtSecret = "secreto-jwt-clinico-muy-seguro-32chars"
+		apiKey    = "clave-servicio-api-key-integracion"
+	)
+	futuro := time.Now().Add(time.Hour)
+	pasado := time.Now().Add(-time.Minute)
+
+	t.Run("JWT_SECRET valida token HS256 y aplica RBAC viewer vs nutricionista y admin", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		repo := firestore.NewMockPacienteRepository()
+		e := newEchoWithConfig(repo, serverConfig{
+			Addr:               ":8080",
+			BodyLimit:          "50B",
+			CORSAllowedOrigins: []string{"http://localhost:3000"},
+			JWTSecret:          jwtSecret,
+			Logger:             newStructuredLogger(&logBuf),
+		})
+
+		viewerToken := firmarJWTTest(t, jwtSecret, jwt.SigningMethodHS256, "usr-viewer-1", "viewer", &futuro)
+		nutriToken := firmarJWTTest(t, jwtSecret, jwt.SigningMethodHS256, "usr-nutri-1", "nutricionista", &futuro)
+		adminToken := firmarJWTTest(t, jwtSecret, jwt.SigningMethodHS256, "usr-admin-1", "admin", &futuro)
+		guestToken := firmarJWTTest(t, jwtSecret, jwt.SigningMethodHS256, "usr-guest-1", "guest", &futuro)
+
+		// Rutas públicas exentas sin token
+		for _, path := range []string{"/", "/health", "/ready"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusOK, rec.Code, path)
+		}
+
+		// Viewer puede leer
+		reqGet := httptest.NewRequest(http.MethodGet, "/pacientes", nil)
+		reqGet.Header.Set(echo.HeaderAuthorization, "Bearer "+viewerToken)
+		recGet := httptest.NewRecorder()
+		e.ServeHTTP(recGet, reqGet)
+		assert.Equal(t, http.StatusOK, recGet.Code)
+
+		reqHead := httptest.NewRequest(http.MethodHead, "/pacientes", nil)
+		reqHead.Header.Set(echo.HeaderAuthorization, "Bearer "+viewerToken)
+		recHead := httptest.NewRecorder()
+		e.ServeHTTP(recHead, reqHead)
+		assert.Equal(t, http.StatusMethodNotAllowed, recHead.Code)
+
+		// Viewer recibe 403 en escritura (y antes de BodyLimit)
+		for _, tc := range []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodPost, "/pacientes", `{"nombre":"Bloqueado","edad":30,"peso":70,"porcentaje_grasa":20,"extra":"excede-50-bytes"}`},
+			{http.MethodPut, "/pacientes/paciente-001", `{"nombre":"Edit","edad":30,"peso":70,"porcentaje_grasa":20}`},
+			{http.MethodPatch, "/pacientes/paciente-001", `{"peso":71}`},
+			{http.MethodDelete, "/pacientes/paciente-001", ""},
+			{http.MethodPost, "/pacientes/paciente-001/restore", ""},
+			{http.MethodPost, "/pacientes/paciente-001/controles", `{"peso":70,"porcentaje_grasa":20}`},
+			{http.MethodPost, "/ready", ""},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			if tc.body != "" {
+				req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			}
+			req.Header.Set(echo.HeaderOrigin, "http://localhost:3000")
+			req.Header.Set(echo.HeaderAuthorization, "Bearer "+viewerToken)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusForbidden, rec.Code, tc.method+" "+tc.path)
+			assert.Contains(t, rec.Body.String(), "Acceso denegado para este rol")
+			assert.Equal(t, "http://localhost:3000", rec.Header().Get(echo.HeaderAccessControlAllowOrigin))
+		}
+
+		// Rol desconocido recibe 403 incluso en lectura
+		reqGuest := httptest.NewRequest(http.MethodGet, "/pacientes", nil)
+		reqGuest.Header.Set(echo.HeaderAuthorization, "Bearer "+guestToken)
+		recGuest := httptest.NewRecorder()
+		e.ServeHTTP(recGuest, reqGuest)
+		assert.Equal(t, http.StatusForbidden, recGuest.Code)
+
+		// Nutricionista y admin tienen acceso de escritura (usamos instancia con BodyLimit normal)
+		eWrite := newEchoWithConfig(repo, serverConfig{
+			Addr:      ":8080",
+			BodyLimit: defaultBodyLimit,
+			JWTSecret: jwtSecret,
+			Logger:    newStructuredLogger(&logBuf),
+		})
+		for _, tok := range []string{nutriToken, adminToken} {
+			reqPost := httptest.NewRequest(http.MethodPost, "/pacientes", strings.NewReader(`{"nombre":"Permitido","edad":30,"peso":70}`))
+			reqPost.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			reqPost.Header.Set(echo.HeaderAuthorization, "Bearer "+tok)
+			recPost := httptest.NewRecorder()
+			eWrite.ServeHTTP(recPost, reqPost)
+			assert.Equal(t, http.StatusCreated, recPost.Code)
+		}
+
+		// Logging de auth_forbidden (WARN) sin filtrar el JWT completo
+		rawLogs := logBuf.String()
+		assert.NotContains(t, rawLogs, viewerToken)
+		assert.NotContains(t, rawLogs, jwtSecret)
+		assert.Contains(t, rawLogs, `"msg":"auth_forbidden"`)
+		assert.Contains(t, rawLogs, `"level":"WARN"`)
+		assert.Contains(t, rawLogs, `"subject":"usr-viewer-1"`)
+		assert.Contains(t, rawLogs, `"role":"viewer"`)
+	})
+
+	t.Run("tokens invalidos, expirados, sin claims o con otro algoritmo responden 401", func(t *testing.T) {
+		e := newEchoWithConfig(firestore.NewMockPacienteRepository(), serverConfig{
+			Addr:      ":8080",
+			BodyLimit: defaultBodyLimit,
+			JWTSecret: jwtSecret,
+			Logger:    newStructuredLogger(io.Discard),
+		})
+
+		invalidos := []struct {
+			name   string
+			header string
+			val    string
+		}{
+			{"sin cabecera", "", ""},
+			{"token malformado", echo.HeaderAuthorization, "Bearer no.es.jwt"},
+			{"firma incorrecta", echo.HeaderAuthorization, "Bearer " + firmarJWTTest(t, "otro-secreto", jwt.SigningMethodHS256, "u1", "admin", &futuro)},
+			{"token expirado", echo.HeaderAuthorization, "Bearer " + firmarJWTTest(t, jwtSecret, jwt.SigningMethodHS256, "u1", "admin", &pasado)},
+			{"sin exp", echo.HeaderAuthorization, "Bearer " + firmarJWTTest(t, jwtSecret, jwt.SigningMethodHS256, "u1", "admin", nil)},
+			{"sin sub", echo.HeaderAuthorization, "Bearer " + firmarJWTTest(t, jwtSecret, jwt.SigningMethodHS256, "", "admin", &futuro)},
+			{"sin role", echo.HeaderAuthorization, "Bearer " + firmarJWTTest(t, jwtSecret, jwt.SigningMethodHS256, "u1", "", &futuro)},
+			{"algoritmo none", echo.HeaderAuthorization, "Bearer " + firmarJWTTest(t, "", jwt.SigningMethodNone, "u1", "admin", &futuro)},
+			{"HS512 rechazado", echo.HeaderAuthorization, "Bearer " + firmarJWTTest(t, jwtSecret, jwt.SigningMethodHS512, "u1", "admin", &futuro)},
+			{"X-API-Key rechazada si no hay API_KEY", "X-API-Key", firmarJWTTest(t, jwtSecret, jwt.SigningMethodHS256, "u1", "admin", &futuro)},
+		}
+
+		for _, tc := range invalidos {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, "/pacientes", nil)
+				if tc.header != "" {
+					req.Header.Set(tc.header, tc.val)
+				}
+				rec := httptest.NewRecorder()
+				e.ServeHTTP(rec, req)
+				assert.Equal(t, http.StatusUnauthorized, rec.Code)
+				assert.Contains(t, rec.Body.String(), "No autorizado")
+			})
+		}
+	})
+
+	t.Run("convivencia dual API_KEY y JWT_SECRET", func(t *testing.T) {
+		e := newEchoWithConfig(firestore.NewMockPacienteRepository(), serverConfig{
+			Addr:      ":8080",
+			BodyLimit: defaultBodyLimit,
+			APIKey:    apiKey,
+			JWTSecret: jwtSecret,
+			Logger:    newStructuredLogger(io.Discard),
+		})
+		viewerToken := firmarJWTTest(t, jwtSecret, jwt.SigningMethodHS256, "u-viewer", "viewer", &futuro)
+		adminToken := firmarJWTTest(t, jwtSecret, jwt.SigningMethodHS256, "u-admin", "admin", &futuro)
+
+		// X-API-Key valida permite lectura y escritura
+		reqKey := httptest.NewRequest(http.MethodPost, "/pacientes", strings.NewReader(`{"nombre":"Via Key","edad":25,"peso":60}`))
+		reqKey.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		reqKey.Header.Set("X-API-Key", apiKey)
+		recKey := httptest.NewRecorder()
+		e.ServeHTTP(recKey, reqKey)
+		assert.Equal(t, http.StatusCreated, recKey.Code)
+
+		// Authorization: Bearer con API_KEY tambien funciona
+		reqBearerKey := httptest.NewRequest(http.MethodPost, "/pacientes", strings.NewReader(`{"nombre":"Via Bearer Key","edad":25,"peso":60}`))
+		reqBearerKey.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		reqBearerKey.Header.Set(echo.HeaderAuthorization, "Bearer "+apiKey)
+		recBearerKey := httptest.NewRecorder()
+		e.ServeHTTP(recBearerKey, reqBearerKey)
+		assert.Equal(t, http.StatusCreated, recBearerKey.Code)
+
+		// Authorization: Bearer con JWT aplica RBAC
+		reqViewerPost := httptest.NewRequest(http.MethodPost, "/pacientes", strings.NewReader(`{"nombre":"Deny","edad":25,"peso":60}`))
+		reqViewerPost.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		reqViewerPost.Header.Set(echo.HeaderAuthorization, "Bearer "+viewerToken)
+		recViewerPost := httptest.NewRecorder()
+		e.ServeHTTP(recViewerPost, reqViewerPost)
+		assert.Equal(t, http.StatusForbidden, recViewerPost.Code)
+
+		reqAdminPost := httptest.NewRequest(http.MethodPost, "/pacientes", strings.NewReader(`{"nombre":"Via JWT Admin","edad":25,"peso":60}`))
+		reqAdminPost.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		reqAdminPost.Header.Set(echo.HeaderAuthorization, "Bearer "+adminToken)
+		recAdminPost := httptest.NewRecorder()
+		e.ServeHTTP(recAdminPost, reqAdminPost)
+		assert.Equal(t, http.StatusCreated, recAdminPost.Code)
+
+		// X-API-Key nunca acepta un JWT aunque sea valido
+		reqJWTInKeyHeader := httptest.NewRequest(http.MethodGet, "/pacientes", nil)
+		reqJWTInKeyHeader.Header.Set("X-API-Key", adminToken)
+		recJWTInKeyHeader := httptest.NewRecorder()
+		e.ServeHTTP(recJWTInKeyHeader, reqJWTInKeyHeader)
+		assert.Equal(t, http.StatusUnauthorized, recJWTInKeyHeader.Code)
+	})
 }
 
 var _ io.ReadCloser = (*partialLimitReader)(nil)

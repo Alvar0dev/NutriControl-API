@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -343,6 +344,35 @@ func TestOpenAPIContratoParidadRouter(t *testing.T) {
 	assert.Equal(t, 30, stats.Operations)
 	assert.Equal(t, stats.CodeRoutes, stats.Operations)
 	assert.Equal(t, stats.UniqueOperationID, stats.Operations)
+
+	// Confirmar que JWT_SECRET comparte exactamente las mismas exenciones públicas que API_KEY
+	eJWT := newEchoWithConfig(repo, serverConfig{
+		Addr:      ":8080",
+		BodyLimit: defaultBodyLimit,
+		JWTSecret: "paridad-openapi-jwt-secret-32chars!!",
+		Logger:    newStructuredLogger(io.Discard),
+	})
+	assert.Equal(t, rutasPublicas, detectarRutasPublicasAuth(eJWT, codeRoutes))
+
+	// Confirmar que toda operación protegida documenta 401 y 403 en docs/openapi.yaml
+	var doc map[string]any
+	require.NoError(t, yaml.Unmarshal(specRaw, &doc))
+	pathsMap := doc["paths"].(map[string]any)
+	for pathKey, itemAny := range pathsMap {
+		itemMap := itemAny.(map[string]any)
+		for metodo, opAny := range itemMap {
+			if !metodosHTTPValidos[strings.ToUpper(metodo)] {
+				continue
+			}
+			rutaOp := strings.ToLower(metodo) + " " + pathKey
+			if rutasPublicas[rutaOp] {
+				continue
+			}
+			resps := opAny.(map[string]any)["responses"].(map[string]any)
+			assert.Contains(t, resps, "401", "falta 401 en %s", rutaOp)
+			assert.Contains(t, resps, "403", "falta 403 en %s", rutaOp)
+		}
+	}
 }
 
 func TestValidarContratoOpenAPIErrores(t *testing.T) {
@@ -1063,11 +1093,13 @@ func TestOpenAPIRespuestasHandlersContraSchemas(t *testing.T) {
 	var doc map[string]any
 	require.NoError(t, yaml.Unmarshal(specRaw, &doc))
 
+	const jwtSecretSchema = "secreto-jwt-openapi-schemas-32chars!!"
 	repo := firestore.NewMockPacienteRepository()
 	e := newEchoWithConfig(repo, serverConfig{
 		Addr:      ":8080",
 		BodyLimit: "1K",
 		APIKey:    "clave-contrato-schema",
+		JWTSecret: jwtSecretSchema,
 		Logger:    newStructuredLogger(io.Discard),
 	})
 
@@ -1119,10 +1151,19 @@ func TestOpenAPIRespuestasHandlersContraSchemas(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	validarYRegistrar(http.MethodGet, "/ready", rec)
 
-	// 401 sin API key
+	// 401 sin credencial
 	rec = doReq(t, e, http.MethodGet, "/pacientes", "", nil)
 	require.Equal(t, http.StatusUnauthorized, rec.Code)
 	validarYRegistrar(http.MethodGet, "/pacientes", rec)
+
+	// 403 con JWT viewer intentando escritura
+	futuro := time.Now().Add(time.Hour)
+	viewerToken := firmarJWTTest(t, jwtSecretSchema, jwt.SigningMethodHS256, "u-openapi-viewer", "viewer", &futuro)
+	rec = doReq(t, e, http.MethodPost, "/pacientes", `{"nombre":"No Autorizado","edad":30,"peso":70}`, map[string]string{
+		echo.HeaderAuthorization: "Bearer " + viewerToken,
+	})
+	require.Equal(t, http.StatusForbidden, rec.Code)
+	validarYRegistrar(http.MethodPost, "/pacientes", rec)
 
 	// 413 BodyLimit
 	oversized := `{"nombre":"` + strings.Repeat("a", 1500) + `","edad":30,"peso":70,"porcentaje_grasa":20}`

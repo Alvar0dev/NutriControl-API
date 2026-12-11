@@ -4,6 +4,7 @@ go 1.26.1
 
 require (
 	cloud.google.com/go/firestore v1.28.0
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/labstack/echo/v4 v4.16.0
 	github.com/labstack/gommon v0.5.0
 	github.com/stretchr/testify v1.12.1
