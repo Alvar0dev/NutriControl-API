@@ -345,14 +345,27 @@ func TestOpenAPIContratoParidadRouter(t *testing.T) {
 	assert.Equal(t, stats.CodeRoutes, stats.Operations)
 	assert.Equal(t, stats.UniqueOperationID, stats.Operations)
 
-	// Confirmar que JWT_SECRET comparte exactamente las mismas exenciones públicas que API_KEY
-	eJWT := newEchoWithConfig(repo, serverConfig{
-		Addr:      ":8080",
-		BodyLimit: defaultBodyLimit,
-		JWTSecret: "paridad-openapi-jwt-secret-32chars!!",
-		Logger:    newStructuredLogger(io.Discard),
-	})
-	assert.Equal(t, rutasPublicas, detectarRutasPublicasAuth(eJWT, codeRoutes))
+	// Confirmar que JWT_SECRET, JWT_PUBLIC_KEY y JWKS_URL comparten exactamente las mismas exenciones públicas que API_KEY
+	for _, tc := range []struct {
+		name string
+		cfg  serverConfig
+	}{
+		{
+			name: "JWT_SECRET",
+			cfg:  serverConfig{Addr: ":8080", BodyLimit: defaultBodyLimit, JWTSecret: "paridad-openapi-jwt-secret-32chars!!", Logger: newStructuredLogger(io.Discard)},
+		},
+		{
+			name: "JWT_PUBLIC_KEY",
+			cfg:  serverConfig{Addr: ":8080", BodyLimit: defaultBodyLimit, JWTPublicKey: "paridad-pem-invalido-fail-closed", Logger: newStructuredLogger(io.Discard)},
+		},
+		{
+			name: "JWKS_URL",
+			cfg:  serverConfig{Addr: ":8080", BodyLimit: defaultBodyLimit, JWKSURL: "https://idp.example.com/.well-known/jwks.json", Logger: newStructuredLogger(io.Discard)},
+		},
+	} {
+		eMode := newEchoWithConfig(repo, tc.cfg)
+		assert.Equal(t, rutasPublicas, detectarRutasPublicasAuth(eMode, codeRoutes), tc.name)
+	}
 
 	// Confirmar que toda operación protegida documenta 401 y 403 en docs/openapi.yaml
 	var doc map[string]any
@@ -1094,13 +1107,15 @@ func TestOpenAPIRespuestasHandlersContraSchemas(t *testing.T) {
 	require.NoError(t, yaml.Unmarshal(specRaw, &doc))
 
 	const jwtSecretSchema = "secreto-jwt-openapi-schemas-32chars!!"
+	privSchema, pemSchema := generarParRSATest(t, 2048)
 	repo := firestore.NewMockPacienteRepository()
 	e := newEchoWithConfig(repo, serverConfig{
-		Addr:      ":8080",
-		BodyLimit: "1K",
-		APIKey:    "clave-contrato-schema",
-		JWTSecret: jwtSecretSchema,
-		Logger:    newStructuredLogger(io.Discard),
+		Addr:         ":8080",
+		BodyLimit:    "1K",
+		APIKey:       "clave-contrato-schema",
+		JWTSecret:    jwtSecretSchema,
+		JWTPublicKey: pemSchema,
+		Logger:       newStructuredLogger(io.Discard),
 	})
 
 	doReq := func(t *testing.T, targetEcho *echo.Echo, method, reqPath, body string, headers map[string]string) *httptest.ResponseRecorder {
@@ -1156,11 +1171,18 @@ func TestOpenAPIRespuestasHandlersContraSchemas(t *testing.T) {
 	require.Equal(t, http.StatusUnauthorized, rec.Code)
 	validarYRegistrar(http.MethodGet, "/pacientes", rec)
 
-	// 403 con JWT viewer intentando escritura
+	// 403 con JWT viewer (HS256 y RS256) intentando escritura
 	futuro := time.Now().Add(time.Hour)
 	viewerToken := firmarJWTTest(t, jwtSecretSchema, jwt.SigningMethodHS256, "u-openapi-viewer", "viewer", &futuro)
 	rec = doReq(t, e, http.MethodPost, "/pacientes", `{"nombre":"No Autorizado","edad":30,"peso":70}`, map[string]string{
 		echo.HeaderAuthorization: "Bearer " + viewerToken,
+	})
+	require.Equal(t, http.StatusForbidden, rec.Code)
+	validarYRegistrar(http.MethodPost, "/pacientes", rec)
+
+	rsViewerToken := firmarRS256JWTTest(t, privSchema, "", jwt.SigningMethodRS256, "u-openapi-rs-viewer", "viewer", "", nil, &futuro)
+	rec = doReq(t, e, http.MethodPost, "/pacientes", `{"nombre":"No Autorizado RS256","edad":30,"peso":70}`, map[string]string{
+		echo.HeaderAuthorization: "Bearer " + rsViewerToken,
 	})
 	require.Equal(t, http.StatusForbidden, rec.Code)
 	validarYRegistrar(http.MethodPost, "/pacientes", rec)

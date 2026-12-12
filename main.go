@@ -19,7 +19,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
 	"github.com/labstack/gommon/bytes"
@@ -41,20 +40,7 @@ const (
 	writeTimeout         = 15 * time.Second
 	idleTimeout          = 60 * time.Second
 	shutdownTimeout      = 10 * time.Second
-
-	roleViewer        = "viewer"
-	roleNutricionista = "nutricionista"
-	roleAdmin         = "admin"
-
-	contextKeySubject    = "auth_subject"
-	contextKeyRole       = "auth_role"
-	contextKeyAuthMethod = "auth_method"
 )
-
-type nutricontrolClaims struct {
-	Role string `json:"role"`
-	jwt.RegisteredClaims
-}
 
 type serverConfig struct {
 	Addr               string
@@ -64,8 +50,19 @@ type serverConfig struct {
 	RateLimitBurst     int
 	APIKey             string
 	JWTSecret          string
+	JWTPublicKey       string
+	JWKSURL            string
+	JWKSCacheTTL       time.Duration
+	JWTIssuer          string
+	JWTAudience        string
 	TrustProxy         bool
 	Logger             *slog.Logger
+}
+
+func (c serverConfig) jwtEnabled() bool {
+	return strings.TrimSpace(c.JWTSecret) != "" ||
+		strings.TrimSpace(c.JWTPublicKey) != "" ||
+		strings.TrimSpace(c.JWKSURL) != ""
 }
 
 // newStructuredLogger construye un logger JSON estándar (log/slog) sobre w.
@@ -187,75 +184,6 @@ func resolveRateLimit(rpsEnv, burstEnv string) (float64, int) {
 	return clampedRPS, finalBurst
 }
 
-// resolveAPIKey normaliza API_KEY recortando espacios y advierte si solo contiene espacios,
-// dejando la autenticación desactivada cuando queda vacía.
-func resolveAPIKey(apiKeyEnv string) string {
-	key := strings.TrimSpace(apiKeyEnv)
-	if key == "" && apiKeyEnv != "" {
-		slog.Warn("API_KEY solo contiene espacios, autenticación desactivada")
-	}
-	return key
-}
-
-// resolveJWTSecret normaliza JWT_SECRET recortando espacios y advierte si solo contiene espacios.
-func resolveJWTSecret(secretEnv string) string {
-	secret := strings.TrimSpace(secretEnv)
-	if secret == "" && secretEnv != "" {
-		slog.Warn("JWT_SECRET solo contiene espacios, autenticación JWT desactivada")
-	}
-	return secret
-}
-
-func isPublicAuthExempt(c echo.Context) bool {
-	if c.Request().Method == http.MethodOptions {
-		return true
-	}
-	return c.Request().Method == http.MethodGet && (c.Path() == "/health" || c.Path() == "/ready" || c.Path() == "/")
-}
-
-func isBearerCredential(c echo.Context, key string) bool {
-	for _, hdr := range c.Request().Header.Values(echo.HeaderAuthorization) {
-		if len(hdr) >= 7 && strings.EqualFold(hdr[:7], "Bearer ") && hdr[7:] == key {
-			return true
-		}
-	}
-	return false
-}
-
-func parseAndValidateJWT(tokenStr string, secret []byte) (*nutricontrolClaims, error) {
-	if len(secret) == 0 {
-		return nil, errors.New("jwt secret vacío")
-	}
-	claims := new(nutricontrolClaims)
-	token, err := jwt.ParseWithClaims(
-		tokenStr,
-		claims,
-		func(t *jwt.Token) (any, error) { return secret, nil },
-		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
-		jwt.WithExpirationRequired(),
-	)
-	if err != nil || !token.Valid {
-		return nil, errors.New("jwt inválido")
-	}
-	claims.Subject = strings.TrimSpace(claims.Subject)
-	claims.Role = strings.ToLower(strings.TrimSpace(claims.Role))
-	if claims.Subject == "" || claims.Role == "" {
-		return nil, errors.New("claims obligatorios ausentes")
-	}
-	return claims, nil
-}
-
-func canAccessMethod(role, httpMethod string) bool {
-	switch role {
-	case roleAdmin, roleNutricionista:
-		return true
-	case roleViewer:
-		return httpMethod == http.MethodGet || httpMethod == http.MethodHead
-	default:
-		return false
-	}
-}
-
 // resolveTrustProxy interpreta TRUST_PROXY de forma segura; valores vacíos o inválidos devuelven false
 // para evitar aceptar cabeceras X-Forwarded-For sin proxy inverso de confianza delante.
 func resolveTrustProxy(trustProxyEnv string) bool {
@@ -288,6 +216,11 @@ func loadServerConfig() serverConfig {
 		RateLimitBurst:     burst,
 		APIKey:             resolveAPIKey(os.Getenv("API_KEY")),
 		JWTSecret:          resolveJWTSecret(os.Getenv("JWT_SECRET")),
+		JWTPublicKey:       resolveJWTPublicKey(os.Getenv("JWT_PUBLIC_KEY")),
+		JWKSURL:            resolveJWKSURL(os.Getenv("JWKS_URL")),
+		JWKSCacheTTL:       resolveJWKSCacheTTL(os.Getenv("JWKS_CACHE_TTL")),
+		JWTIssuer:          resolveJWTIssuer(os.Getenv("JWT_ISSUER")),
+		JWTAudience:        resolveJWTAudience(os.Getenv("JWT_AUDIENCE")),
 		TrustProxy:         resolveTrustProxy(os.Getenv("TRUST_PROXY")),
 	}
 }
@@ -424,13 +357,12 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 		}))
 	}
 	apiKey := strings.TrimSpace(cfg.APIKey)
-	jwtSecret := strings.TrimSpace(cfg.JWTSecret)
-	if apiKey != "" || jwtSecret != "" {
+	jwtVal := newJWTValidator(cfg, logger)
+	if apiKey != "" || jwtVal.enabled {
 		var expectedKeyHash [32]byte
 		if apiKey != "" {
 			expectedKeyHash = sha256.Sum256([]byte(apiKey))
 		}
-		jwtSecretBytes := []byte(jwtSecret)
 		keyLookup := "header:" + echo.HeaderAuthorization
 		if apiKey != "" {
 			keyLookup += ",header:X-API-Key"
@@ -449,8 +381,8 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 						return true, nil
 					}
 				}
-				if len(jwtSecretBytes) > 0 && isBearerCredential(c, key) {
-					claims, err := parseAndValidateJWT(key, jwtSecretBytes)
+				if jwtVal.enabled && isBearerCredential(c, key) {
+					claims, err := jwtVal.ParseAndValidate(c.Request().Context(), key)
 					if err == nil {
 						c.Set(contextKeyAuthMethod, "jwt")
 						c.Set(contextKeySubject, claims.Subject)
@@ -474,7 +406,7 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 			},
 		}))
 	}
-	if jwtSecret != "" {
+	if jwtVal.enabled {
 		e.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
 			return func(c echo.Context) error {
 				if isPublicAuthExempt(c) {
@@ -625,7 +557,8 @@ func main() {
 		slog.Float64("rate_limit_rps", cfg.RateLimitRPS),
 		slog.Int("rate_limit_burst", cfg.RateLimitBurst),
 		slog.Bool("auth_enabled", cfg.APIKey != ""),
-		slog.Bool("jwt_enabled", cfg.JWTSecret != ""),
+		slog.Bool("jwt_enabled", cfg.jwtEnabled()),
+		slog.Bool("jwks_enabled", strings.TrimSpace(cfg.JWKSURL) != ""),
 		slog.Bool("trust_proxy", cfg.TrustProxy),
 	)
 	if err := runServer(ctx, srv, shutdownTimeout); err != nil {

@@ -5,11 +5,11 @@ info:
   description: |
     API REST para gestión de pacientes y controles clínicos nutricionales desarrollada en Go 1.26 con Echo v4 y persistencia en Google Cloud Firestore (o repositorio mock en memoria para desarrollo y pruebas).
 
-    ### Autenticación y autorización opcional (`API_KEY` y `JWT_SECRET`)
-    - **API Key (`API_KEY`)**: si la variable está configurada (no vacía), autentica peticiones mediante `Authorization: Bearer <API_KEY>` o `X-API-Key: <API_KEY>` validando en tiempo constante sobre digest SHA-256, con acceso completo de servicio.
-    - **JWT (`JWT_SECRET`)**: si la variable está configurada (no vacía), acepta tokens firmados con **HS256** enviados vía `Authorization: Bearer <JWT>` (no mediante `X-API-Key`), exigiendo los claims `sub` (no vacío), `exp` (vigente) y `role` (`viewer`, `nutricionista` o `admin`).
-    - **Convivencia dual y RBAC (`403 Forbidden`)**: `API_KEY` y `JWT_SECRET` pueden activarse juntas. Los tokens `viewer` solo pueden ejecutar `GET`/`HEAD` (`POST`/`PUT`/`PATCH`/`DELETE` responden `403`); `nutricionista` y `admin` tienen acceso de lectura y escritura; roles distintos o ausentes se rechazan con `403` o `401`.
-    - Si ni `API_KEY` ni `JWT_SECRET` están configuradas, la autenticación queda desactivada en tiempo de ejecución.
+    ### Autenticación y autorización opcional (`API_KEY`, `JWT_SECRET`, `JWT_PUBLIC_KEY` y `JWKS_URL`)
+    - **API Key (`API_KEY`)**: si la variable está configurada (no vacía), autentica peticiones mediante `Authorization: Bearer <API_KEY>` o `X-API-Key: <API_KEY>` validando en tiempo constante sobre digest SHA-256, con acceso completo de servicio (`admin`).
+    - **JWT (`HS256` / `RS256`)**: acepta tokens enviados vía `Authorization: Bearer <JWT>` (no mediante `X-API-Key`) firmados con **HS256** (`JWT_SECRET`) y/o **RS256** (`JWT_PUBLIC_KEY` en PEM RSA >= 2048 bits o `JWKS_URL` HTTPS/loopback con caché `JWKS_CACHE_TTL`), exigiendo los claims `sub` (no vacío), `exp` (vigente) y `role` (`viewer`, `nutricionista` o `admin`), más validación opcional de `iss`/`aud` (`JWT_ISSUER`/`JWT_AUDIENCE`).
+    - **Convivencia y RBAC (`403 Forbidden`)**: `API_KEY`, `JWT_SECRET`, `JWT_PUBLIC_KEY` y `JWKS_URL` pueden convivir sin confusión de algoritmos (`HS256` y `RS256` aislados). Los tokens `viewer` solo pueden ejecutar `GET`/`HEAD` (`POST`/`PUT`/`PATCH`/`DELETE` responden `403`); `nutricionista` y `admin` tienen acceso de lectura y escritura; roles distintos o ausentes se rechazan con `403` o `401`.
+    - Si ninguna de `API_KEY`, `JWT_SECRET`, `JWT_PUBLIC_KEY` ni `JWKS_URL` está configurada, la autenticación queda desactivada en tiempo de ejecución; si alguna viene mal configurada (p. ej. PEM inválido o `JWKS_URL` inseguro), falla cerrado con `401`.
     - Los métodos `OPTIONS` y las rutas públicas `GET /`, `GET /health` y `GET /ready` están exentos de autenticación y RBAC.
 
     ### Protección de tráfico, límites y cabeceras
@@ -40,7 +40,7 @@ paths:
       tags: [Sistema]
       summary: Bienvenida / estado básico de la API
       operationId: getRoot
-      description: Devuelve un mensaje en texto plano confirmando que la API está operativa. Está exento de autenticación (`API_KEY` y `JWT_SECRET`), aunque sí sujeto a `RateLimiter` si está habilitado.
+      description: Devuelve un mensaje en texto plano confirmando que la API está operativa. Está exento de autenticación (`API_KEY` y JWT `HS256`/`RS256`), aunque sí sujeto a `RateLimiter` si está habilitado.
       security: []
       responses:
         "200":
@@ -947,7 +947,7 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
-      description: Token JWT firmado con HS256 (`JWT_SECRET`, claims `sub`, `role` y `exp`) o API Key (`API_KEY`) enviada en la cabecera `Authorization` con esquema `Bearer <token>`.
+      description: "Token JWT firmado con HS256 (`JWT_SECRET`) o RS256 (`JWT_PUBLIC_KEY` / `JWKS_URL`) —claims `sub`, `role` y `exp`, con validación opcional de `iss`/`aud` vía `JWT_ISSUER`/`JWT_AUDIENCE`— o API Key (`API_KEY`) enviada en la cabecera `Authorization` con esquema `Bearer <token>`."
     ApiKeyHeader:
       type: apiKey
       in: header
@@ -1033,7 +1033,7 @@ components:
           example:
             error: "El campo 'peso' debe ser mayor que 0 y menor o igual a 500"
     Unauthorized:
-      description: Credencial ausente o inválida (`API_KEY` o JWT malformado/expirado/sin claims obligatorios)
+      description: Credencial ausente o inválida (`API_KEY` o JWT `HS256`/`RS256` malformado/expirado/firma inválida/sin claims obligatorios)
       content:
         application/json:
           schema:
