@@ -1,6 +1,6 @@
 # Plan de Continuación — NutriControl API
 
-Hoja de ruta operativa para retomar las siguientes sesiones sin reprocesar análisis ni arquitectura. Parte del estado posterior a **v1.0.32** (`JWT_SECRET` `HS256` opcional, convivencia dual con `API_KEY`, RBAC `403` y contrato OpenAPI actualizado en commit `cc3ff3b`, más confirmación CI `v1.0.31` run `48527573369` PASS `1m12s` con `-race` y `docker-smoke`) con la suite de autenticación, contrato OpenAPI y contenedor verificados.
+Hoja de ruta operativa para retomar las siguientes sesiones sin reprocesar análisis ni arquitectura. Parte del estado posterior a **v1.0.33** (`RS256` vía `JWT_PUBLIC_KEY` / `JWKS_URL` RFC 7517, `JWT_ISSUER` / `JWT_AUDIENCE`, aislamiento algorítmico `HS256`/`RS256` y fail-closed `401` sin nuevas deps en commit `aa5fcd9`, más confirmación CI `v1.0.32` run `48811679197` PASS en ambos jobs con `-race` y `docker-smoke`) con la suite de autenticación asimétrica, contrato OpenAPI y contenedor verificados.
 
 ---
 
@@ -17,23 +17,24 @@ Hoja de ruta operativa para retomar las siguientes sesiones sin reprocesar anál
 | **Completada (`ff605f4`)** | **Test automático de paridad `docs/openapi.yaml` ↔ router (`openapi_test.go`)** | `Risk: item 5` (promoción `go.mod`) — auditoría `PASS` | Verifica en `go test` / CI paridad 1:1 (`22` paths, `30` ops, `:param`), `$ref`, `operationId`, `map[any]any`, `exclusiveMinimum` bool y `Skipper` en vivo (`detectarRutasPublicasAuth`). `go.yaml.in/yaml/v3` solo en tests (`go.sum` intacto). |
 | **Completada (`891abe4`, `549e97d`)** | **Validación de payloads JSON contra `openapi.yaml` y smoke test Docker en CI** | `Risk: item 5` y `item 6` — auditoría `PASS` | `TestOpenAPIRespuestasHandlersContraSchemas` valida las `30` operaciones reales + errores `400/401/404/413/429/503` + cabeceras (`Retry-After`, `Content-Disposition`); `docker-smoke` en `.github/workflows/ci.yml` verifica imagen `Dockerfile`, auth y `SIGTERM` en `ubuntu-latest` tras el push. |
 | `v1.0.31` | Confirmar primera corrida en verde de `docker-smoke` en GitHub Actions | `Risk: none` | **Completada** (run `48527573369` PASS en `1m12s` con `Go Vet, Test (race) & Build` y `Docker Build & Smoke Test`). |
-| `v1.0.32` | **Autenticación JWT `HS256` (`golang-jwt/jwt/v5`), convivencia `API_KEY` y RBAC `403`** | `Risk: item 2` y `item 5` → auditoría PASS (`63ee773d`) | **Completada** (`cc3ff3b`): `JWT_SECRET`, `sub`/`role`/`exp`, `viewer`/`nutricionista`/`admin`, `BearerAuth` JWT + `403` en OpenAPI `30/30`. |
-| **Opcional (1.º)** | **Evolución asimétrica `RS256`/JWKS (si se delega emisión a IdP externo)** | `Risk: item 2` y `item 5` → verificador read-only | Solo si un gateway/IdP (Auth0, Firebase Auth, Keycloak) emite tokens asimétricos y se necesita rotación vía JWKS. |
-| **Opcional (2.º)** | **Cuotas distribuidas o índices compuestos en Firestore** | `Risk: item 5` o `item 1` | Redis/Cloud Armor para rate limit multi-réplica, o `firestore.indexes.json` + cursores si el volumen de `SearchPacientes` supera la escala en memoria. |
-| **Opcional (3.º)** | **Métricas operativas o auditoría estructurada de mutaciones clínicas** | `Risk: none` o `item 3` | Instrumentación `/metrics` / OpenTelemetry o bitácora de auditoría por `auth_subject` en altas/bajas/controles. |
+| `v1.0.32` | **Autenticación JWT `HS256` (`golang-jwt/jwt/v5`), convivencia `API_KEY` y RBAC `403`** | `Risk: item 2` y `item 5` → auditoría PASS (`63ee773d`) | **Completada** (`cc3ff3b` + CI `48811679197` PASS): `JWT_SECRET`, `sub`/`role`/`exp`, `viewer`/`nutricionista`/`admin`, `BearerAuth` JWT + `403` en OpenAPI `30/30`. |
+| `v1.0.33` | **Soporte JWT asimétrico `RS256` / JWKS (`JWT_PUBLIC_KEY`, `JWKS_URL`, `JWT_ISSUER`, `JWT_AUDIENCE`)** | `Risk: item 2` y `item 5` → auditoría PASS (`6f6e7b15`) | **Completada** (`aa5fcd9`): `auth_jwt.go` stdlib sin deps nuevas, caché TTL `sync.RWMutex` + cooldown `30s`, fail-closed `401` y paridad OpenAPI `30/30`. |
+| **Control rápido (inicio mañana)** | **Confirmar corrida CI `v1.0.33` (`-race` + `docker-smoke`) en GitHub Actions** | `Risk: none` | Verificar `gh run list --limit 3` sobre `aa5fcd9` y cierre documental `v1.0.33`. |
+| **Opcional (1.º)** | **Cuotas distribuidas o índices compuestos en Firestore** | `Risk: item 5` o `item 1` | Redis/Cloud Armor para rate limit multi-réplica, o `firestore.indexes.json` + cursores si el volumen de `SearchPacientes` supera la escala en memoria. |
+| **Opcional (2.º)** | **Auditoría estructurada de mutaciones clínicas o métricas operativas** | `Risk: none` o `item 3` | Bitácora JSON de auditoría por `auth_subject`/`role` en altas/bajas/controles o exposición `/metrics` / OpenTelemetry. |
+| **Opcional (3.º)** | **Smoke test de integración contra Firestore Emulator real en CI** | `Risk: item 5` | Añadir servicio/contenedor de Firestore Emulator en `.github/workflows/ci.yml` ejercitando `FIRESTORE_EMULATOR_HOST` junto al flujo gRPC actual. |
 
 Cadena activa de middlewares en `newEchoWithConfig` (`main.go`):
 
 ```text
-IPExtractor (ExtractIPDirect | ExtractIPFromXFFHeader si TRUST_PROXY=true) → RequestID → RequestLoggerWithConfig (log/slog JSON) → RecoverWithConfig → CORS (opcional) → RateLimit (opcional, max 100000, Retry-After) → KeyAuth (opcional, API_KEY SHA-256 + JWT HS256) → RBAC 403 (opcional con JWT_SECRET) → BodyLimit
+IPExtractor (ExtractIPDirect | ExtractIPFromXFFHeader si TRUST_PROXY=true) → RequestID → RequestLoggerWithConfig (log/slog JSON) → RecoverWithConfig → CORS (opcional) → RateLimit (opcional, max 100000, Retry-After) → KeyAuth (opcional, API_KEY SHA-256 + JWT HS256/RS256 PEM/JWKS) → RBAC 403 (opcional con JWT) → BodyLimit
 ```
 
 ---
 
-## 2. Receta A — Autenticación, hardening y observabilidad HTTP en `main.go` (`✅ completada`)
+## 2. Receta A — Autenticación, hardening y observabilidad HTTP (`✅ completada en main.go + auth_jwt.go`)
 
-- **Implementado (`v1.0.23` `de5c6e5` + `v1.0.26` `71ad56f` + `v1.0.27` `da488dc` + `v1.0.32` `cc3ff3b`):** `resolveAPIKey`, `resolveJWTSecret`, `KeyAuthWithConfig` opt-in (`Authorization: Bearer` para `API_KEY` y `JWT_SECRET` vía `isBearerCredential`, y `X-API-Key` exclusivo de `API_KEY`), `parseAndValidateJWT` (`HS256` obligatorio, `exp`, `sub`, `role`), middleware RBAC `403` (`canAccessMethod`: `viewer` solo `GET`/`HEAD`; `nutricionista`/`admin` todo) previo a `BodyLimit`, comparación `SHA-256` + `ConstantTimeCompare`, `"X-API-Key"` en `CORSConfig.AllowHeaders`, `ErrorHandler` `401` JSON, `TRUST_PROXY` (`ExtractIPDirect` por defecto o `ExtractIPFromXFFHeader`), `clampRateLimit` (`100000`), cabecera `Retry-After` en `429` (`calcRetryAfterSeconds`) y logging estructurado JSON vía `log/slog` (`http_request` con `401`/`403`/`429` en `WARN`, `rate_limit_exceeded`, `auth_unauthorized`, `auth_forbidden`, `panic_recovered`).
-- **Evolución futura (solo si delega identidad a IdP externo):** añadir soporte **RS256 / JWKS** manteniendo el middleware RBAC `canAccessMethod` y `BearerAuth`.
+- **Implementado (`v1.0.23` `de5c6e5` + `v1.0.26` `71ad56f` + `v1.0.27` `da488dc` + `v1.0.32` `cc3ff3b` + `v1.0.33` `aa5fcd9`):** `resolveAPIKey`, `resolveJWTSecret`, `resolveJWTPublicKey`, `resolveJWKSURL`, `resolveJWKSCacheTTL`, `resolveJWTIssuer`, `resolveJWTAudience`, `KeyAuthWithConfig` opt-in (`Authorization: Bearer` para `API_KEY` y `jwtValidator` vía `isBearerCredential`, y `X-API-Key` exclusivo de `API_KEY`), `jwtValidator.ParseAndValidate` (`HS256` con `JWT_SECRET` y/o `RS256` con `JWT_PUBLIC_KEY` PEM >= 2048 bits o `JWKS_URL` RFC 7517 con caché `sync.RWMutex` + cooldown `30s` + fail-closed, `exp`, `sub`, `role` e `iss`/`aud` opcionales), middleware RBAC `403` (`canAccessMethod`: `viewer` solo `GET`/`HEAD`; `nutricionista`/`admin` todo) previo a `BodyLimit`, comparación `SHA-256` + `ConstantTimeCompare`, `"X-API-Key"` en `CORSConfig.AllowHeaders`, `ErrorHandler` `401` JSON, `TRUST_PROXY` (`ExtractIPDirect` por defecto o `ExtractIPFromXFFHeader`), `clampRateLimit` (`100000`), cabecera `Retry-After` en `429` (`calcRetryAfterSeconds`) y logging estructurado JSON vía `log/slog` (`http_request` con `401`/`403`/`429` en `WARN`, `rate_limit_exceeded`, `auth_unauthorized`, `auth_forbidden`, `panic_recovered`).
 
 ---
 
@@ -46,8 +47,8 @@ IPExtractor (ExtractIPDirect | ExtractIPFromXFFHeader si TRUST_PROXY=true) → R
 
 ## 4. Receta C — Contrato estático OpenAPI 3.0.3, validación de schemas y smoke test Docker (`✅ completada y verificada en CI`)
 
-- **Implementado (`v1.0.29` `1d26bf6` + `v1.0.30` `ff605f4` + `v1.0.31` `891abe4` y `549e97d` + `v1.0.32` `cc3ff3b`):** archivo `docs/openapi.yaml` (`OpenAPI 3.0.3`, `1593` líneas, `22` paths y `30` operaciones con `BearerAuth` JWT + `#/components/responses/Forbidden` en las `27` rutas protegidas) protegido doblemente en `openapi_test.go` (paridad de rutas/métodos/`Skipper` con `API_KEY` y `JWT_SECRET` y validación estricta de payloads JSON + cabeceras de las `30` operaciones reales incluyendo `403`), más job `docker-smoke` en `.github/workflows/ci.yml` sobre `Dockerfile`.
-- **Verificación CI:** `docker-smoke` confirmado en verde (`v1.0.31` run `48527573369` `PASS` en `1m12s`); pendiente únicamente confirmar el run CI de `v1.0.32` en `ubuntu-latest` tras el push.
+- **Implementado (`v1.0.29` `1d26bf6` + `v1.0.30` `ff605f4` + `v1.0.31` `891abe4` y `549e97d` + `v1.0.32` `cc3ff3b` + `v1.0.33` `aa5fcd9`):** archivo `docs/openapi.yaml` (`OpenAPI 3.0.3`, `1593` líneas, `22` paths y `30` operaciones con `BearerAuth` JWT `HS256`/`RS256` + `#/components/responses/Forbidden` en las `27` rutas protegidas) protegido doblemente en `openapi_test.go` (paridad de rutas/métodos/`Skipper` con `API_KEY`, `JWT_SECRET`, `JWT_PUBLIC_KEY` y `JWKS_URL`, más validación estricta de payloads JSON y cabeceras de las `30` operaciones reales incluyendo `403` con `HS256` y `RS256`), más job `docker-smoke` en `.github/workflows/ci.yml` sobre `Dockerfile`.
+- **Verificación CI:** `docker-smoke` y `-race` confirmados en verde (`v1.0.31` run `48527573369` y `v1.0.32` run `48811679197`); pendiente únicamente confirmar el run CI de `v1.0.33` en `ubuntu-latest` tras el push.
 
 ---
 
@@ -59,8 +60,8 @@ Siguiendo `docs/organizacion-documentacion.md`, **primero commitear las unidades
   - `go mod tidy` (si cambió `go.mod`), `go vet ./...`, `go build ./...`, `go test -cover -count=1 ./...`.
   - Si el cambio toca seguridad (`item 2`), contratos públicos (`item 3`), concurrencia (`item 4`) o entrega/deps (`item 5`): ejecutar subagente auditor read-only (`research`) y aislar su commit.
   - Recordar que `go test -race` no corre en Windows local sin `gcc`; validar en CI (`ubuntu-latest`) tras el push.
-- [ ] **`docs/CHANGELOG.md`:** nueva sección de versión (`v1.0.33+`) con features, hashes exactos, cobertura/tests y bloque **"Dificultades encontradas y por qué se construyó así"**.
-- [ ] **`PROJECT_INDEX.md`:** actualizar árbol (si aplica), §3.1/§3.2/§4.1 según corresponda, tabla §5.4 de variables de entorno, tabla §6 de estado, agregar subsección `§6.xx` de feature, desplazar/renumerar `### Dificultades acumuladas y decisiones de diseño` (actualmente `§6.35`) y añadir los nuevos aprendizajes.
+- [ ] **`docs/CHANGELOG.md`:** nueva sección de versión (`v1.0.34+`) con features, hashes exactos, cobertura/tests y bloque **"Dificultades encontradas y por qué se construyó así"**.
+- [ ] **`PROJECT_INDEX.md`:** actualizar árbol (si aplica), §3.1/§3.2/§4.1 según corresponda, tabla §5.4 de variables de entorno, tabla §6 de estado, agregar subsección `§6.xx` de feature, desplazar/renumerar `### Dificultades acumuladas y decisiones de diseño` (actualmente `§6.36`) y añadir los nuevos aprendizajes.
 - [ ] **`AGENTS.md`:** resumen operativo corto en `Current Architecture` (sin duplicar el detalle del changelog).
 - [ ] **`docs/arquitectura-y-defensa.md`:** actualizar conteo total de tests, sección 4 (evolución), sección 5 (Q&A afectada) y **limpiar §6 Deuda técnica** retirando lo resuelto.
 - [ ] **`odd/task/estado-actual-proyecto.md`:** añadir filas `Txx` con hashes en `## Tasks` y entradas `Lxx` en `## Log`.

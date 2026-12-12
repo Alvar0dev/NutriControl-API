@@ -77,13 +77,16 @@
 - [done] Documentar dificultades y decisiones de diseño v1.0.31 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md y estado ODD (commit `4bd5a29`)
 - [done] Verificar corrida `docker-smoke` en GitHub Actions tras el push (`gh run view 48527573369` PASS en `1m12s`: `Go Vet, Test (race) & Build` + `Docker Build & Smoke Test`)
 - [done] Opción 1: Evolucionar Auth hacia JWT HS256 (`golang-jwt/jwt/v5`, `JWT_SECRET`, convivencia `API_KEY` y RBAC `403`) + `BearerAuth` JWT y `Forbidden` `403` en `docs/openapi.yaml` / `openapi_test.go` (commit `cc3ff3b`)
-- [done] Documentar proceso, dificultades y decisiones de diseño v1.0.32 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md, estado ODD y todo
-- [pending] Verificar corrida CI de `v1.0.32` (`go test -race` + `docker-smoke`) en GitHub Actions tras el push (`gh run list --limit 3`)
-- [pending] Opción 1: Añadir soporte JWT `RS256`/JWKS si un IdP externo emite los tokens (reutilizando RBAC `403` actual)
-- [pending] Opción 2: Cuotas distribuidas (Redis/Cloud Armor) o índices compuestos en Firestore si escala el volumen multi-réplica o `SearchPacientes`
-- [pending] Opción 3: Auditoría estructurada por `auth_subject` en mutaciones clínicas o métricas operativas (`/metrics` / OpenTelemetry)
+- [done] Documentar proceso, dificultades y decisiones de diseño v1.0.32 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md, estado ODD y todo (commit `a09aa9c`)
+- [done] Verificar corrida CI de `v1.0.32` (`go test -race` + `docker-smoke`) en GitHub Actions tras el push (`gh run view 48811679197` PASS en ambos jobs)
+- [done] Opción 1: Añadir soporte JWT `RS256`/JWKS (`JWT_PUBLIC_KEY` PEM, `JWKS_URL` RFC 7517, `JWKS_CACHE_TTL`, `JWT_ISSUER`, `JWT_AUDIENCE`, caché + cooldown anti-DoS, fail-closed `401` y paridad OpenAPI, commit `aa5fcd9`, v1.0.33)
+- [done] Documentar proceso, dificultades y decisiones de diseño v1.0.33 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md, estado ODD y todo
+- [pending] Verificar corrida CI de `v1.0.33` (`go test -race` + `docker-smoke`) en GitHub Actions tras el push (`gh run list --limit 3`)
+- [pending] Opción 1: Cuotas distribuidas (Redis/Cloud Armor) o índices compuestos en Firestore si escala el volumen multi-réplica o `SearchPacientes`
+- [pending] Opción 2: Auditoría estructurada por `auth_subject` en mutaciones clínicas o métricas operativas (`/metrics` / OpenTelemetry)
+- [pending] Opción 3: Smoke test de integración en CI contra Firebase/Firestore Emulator real
 
-=== Estado actual (2026-12-11) ===
+=== Estado actual (2026-12-12) ===
 
-Estado git: rama `main` actualizada (`v1.0.32`, `148` tests top-level en verde: `nutricontrol` `82.4%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`; `go vet`, `go build`, `go mod verify`, auditoría read-only y validación OpenAPI `3.0.3` `30/30` rutas + `403` PASS; CI `v1.0.31` run `48527573369` PASS en `1m12s` con `-race` y `docker-smoke`).
-Pendientes: confirmar CI `v1.0.32` tras el push y elegir siguiente evolución según necesidad (Opción 1: `RS256`/JWKS; Opción 2: cuotas distribuidas / índices compuestos Firestore; Opción 3: auditoría por `auth_subject` / métricas).
+Estado git: rama `main` actualizada (`v1.0.33`, `154` tests top-level en verde: `nutricontrol` `85.3%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`; `go vet`, `go build`, `go mod verify`, auditoría read-only y validación OpenAPI `3.0.3` `30/30` rutas + `403` `HS256`/`RS256` PASS; CI `v1.0.32` run `48811679197` PASS en `Go Vet, Test (race) & Build` y `Docker Build & Smoke Test`).
+Pendientes: confirmar CI `v1.0.33` tras el push y elegir siguiente evolución según necesidad (Opción 1: cuotas distribuidas / índices compuestos Firestore; Opción 2: auditoría por `auth_subject` / métricas; Opción 3: Firestore Emulator real en CI).
