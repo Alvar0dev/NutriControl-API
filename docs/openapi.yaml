@@ -112,6 +112,30 @@ paths:
                     storage: firestore
                     error: Almacenamiento no disponible
 
+  /metrics:
+    get:
+      tags: [Sistema]
+      summary: Exponer métricas operativas en formato Prometheus
+      operationId: getMetrics
+      description: Devuelve contadores atómicos lock-free en formato de exposición Prometheus (`text/plain; version=0.0.4; charset=utf-8`) sin etiquetas de cardinalidad dinámica (`in_flight`, `http_requests_total`, `auth_failures_total`, `rate_limit_exceeded_total` y `clinical_audit_events_total`). Protegido por `API_KEY` o JWT (`viewer`, `nutricionista` o `admin`) cuando la autenticación está habilitada.
+      responses:
+        "200":
+          description: Métricas operativas en texto plano Prometheus
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: |
+                  # HELP nutricontrol_http_requests_in_flight Peticiones HTTP activas en ejecución.
+                  # TYPE nutricontrol_http_requests_in_flight gauge
+                  nutricontrol_http_requests_in_flight 1
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
   /pacientes:
     get:
       tags: [Pacientes]

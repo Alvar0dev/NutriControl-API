@@ -340,8 +340,8 @@ func TestOpenAPIContratoParidadRouter(t *testing.T) {
 	stats, err := validarContratoOpenAPI(specRaw, e.Routes(), rutasPublicas)
 	require.NoError(t, err)
 
-	assert.Equal(t, 22, stats.Paths)
-	assert.Equal(t, 30, stats.Operations)
+	assert.Equal(t, 23, stats.Paths)
+	assert.Equal(t, 31, stats.Operations)
 	assert.Equal(t, stats.CodeRoutes, stats.Operations)
 	assert.Equal(t, stats.UniqueOperationID, stats.Operations)
 
@@ -1166,6 +1166,10 @@ func TestOpenAPIRespuestasHandlersContraSchemas(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	validarYRegistrar(http.MethodGet, "/ready", rec)
 
+	rec = doReq(t, e, http.MethodGet, "/metrics", "", authHdr)
+	require.Equal(t, http.StatusOK, rec.Code)
+	validarYRegistrar(http.MethodGet, "/metrics", rec)
+
 	// 401 sin credencial
 	rec = doReq(t, e, http.MethodGet, "/pacientes", "", nil)
 	require.Equal(t, http.StatusUnauthorized, rec.Code)
@@ -1316,5 +1320,5 @@ func TestOpenAPIRespuestasHandlersContraSchemas(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	validarYRegistrar(http.MethodPost, "/pacientes/{id}/restore", rec)
 
-	assert.Len(t, validadas, 30, "todas las 30 operaciones documentadas deben validarse contra respuestas reales")
+	assert.Len(t, validadas, 31, "todas las 31 operaciones documentadas deben validarse contra respuestas reales")
 }

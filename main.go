@@ -243,7 +243,7 @@ func (strictJSONSerializer) Deserialize(c echo.Context, i any) error {
 }
 
 // newRequestLoggerMiddleware registra cada petición HTTP vía log/slog omitiendo el query string para no exponer filtros clínicos.
-func newRequestLoggerMiddleware(logger *slog.Logger) echo.MiddlewareFunc {
+func newRequestLoggerMiddleware(logger *slog.Logger, metrics *serverMetrics) echo.MiddlewareFunc {
 	return middleware.RequestLoggerWithConfig(middleware.RequestLoggerConfig{
 		LogLatency:      true,
 		LogRemoteIP:     true,
@@ -256,6 +256,9 @@ func newRequestLoggerMiddleware(logger *slog.Logger) echo.MiddlewareFunc {
 		LogResponseSize: true,
 		HandleError:     true,
 		LogValuesFunc: func(c echo.Context, v middleware.RequestLoggerValues) error {
+			if metrics != nil {
+				metrics.recordHTTPStatus(v.Status)
+			}
 			level := slog.LevelInfo
 			if v.Status >= http.StatusInternalServerError || (v.Error != nil && v.Status < http.StatusBadRequest) {
 				level = slog.LevelError
@@ -281,12 +284,13 @@ func newRequestLoggerMiddleware(logger *slog.Logger) echo.MiddlewareFunc {
 	})
 }
 
-// newEchoWithConfig construye Echo con middlewares operativos, IPExtractor seguro, observabilidad slog, protección de entrada (CORS, RateLimit con Retry-After, API Key opcionales, BodyLimit) y rutas.
+// newEchoWithConfig construye Echo con middlewares operativos, IPExtractor seguro, observabilidad slog/Prometheus, protección de entrada (CORS, RateLimit con Retry-After, API Key/JWT opcionales, BodyLimit), auditoría clínica y rutas.
 func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *echo.Echo {
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
+	metrics := newServerMetrics()
 
 	e := echo.New()
 	e.HideBanner = true
@@ -302,7 +306,8 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 	}
 
 	e.Use(middleware.RequestID())
-	e.Use(newRequestLoggerMiddleware(logger))
+	e.Use(newMetricsInFlightMiddleware(metrics))
+	e.Use(newRequestLoggerMiddleware(logger, metrics))
 	e.Use(middleware.RecoverWithConfig(middleware.RecoverConfig{
 		LogErrorFunc: func(c echo.Context, err error, stack []byte) error {
 			logger.Error("panic_recovered",
@@ -341,6 +346,7 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 			},
 			Store: limiterStore,
 			DenyHandler: func(c echo.Context, identifier string, err error) error {
+				metrics.incRateLimitExceeded()
 				c.Response().Header().Set(echo.HeaderRetryAfter, retryAfterHeader)
 				logger.Warn("rate_limit_exceeded",
 					slog.String("remote_ip", identifier),
@@ -393,6 +399,7 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 				return false, nil
 			},
 			ErrorHandler: func(err error, c echo.Context) error {
+				metrics.incAuthFailure("unauthorized")
 				logger.Warn("auth_unauthorized",
 					slog.String("remote_ip", c.RealIP()),
 					slog.String("method", c.Request().Method),
@@ -419,6 +426,7 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 				if canAccessMethod(role, c.Request().Method) {
 					return next(c)
 				}
+				metrics.incAuthFailure("forbidden")
 				sub, _ := c.Get(contextKeySubject).(string)
 				logger.Warn("auth_forbidden",
 					slog.String("remote_ip", c.RealIP()),
@@ -436,11 +444,16 @@ func newEchoWithConfig(repo firestore.PacienteRepository, cfg serverConfig) *ech
 		})
 	}
 	e.Use(middleware.BodyLimit(resolveBodyLimit(cfg.BodyLimit)))
+	e.Use(newClinicalAuditMiddleware(logger, metrics))
 
 	handlers.SetupRoutes(e, repo)
 
 	e.GET("/", func(c echo.Context) error {
 		return c.String(http.StatusOK, "API NutriControl Operativa")
+	})
+
+	e.GET("/metrics", func(c echo.Context) error {
+		return c.Blob(http.StatusOK, prometheusContentType, []byte(metrics.renderPrometheus()))
 	})
 
 	return e
