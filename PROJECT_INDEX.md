@@ -52,6 +52,7 @@ nutricontrol/
 │   ├── constitution.md            # Principios innegociables (hexagonal, testing, minimalismo).
 │   ├── CHANGELOG.md               # Historia de cambios contractuales.
 │   ├── openapi.yaml               # Contrato estático OpenAPI 3.0.3 (31 operaciones, cero deps).
+│   ├── dossier-tecnico.md         # Dossier técnico integral (arquitectura, API, Docker, GCP y trade-offs).
 │   ├── arquitectura-y-defensa.md  # Decisiones de arquitectura y guía Q&A de defensa técnica.
 │   └── organizacion-documentacion.md  # Mapa de esta documentación y porqué.
 └── odd/

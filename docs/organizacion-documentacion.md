@@ -22,6 +22,7 @@ De esto se deriva que **no todos los documentos son necesarios siempre**. Solo s
 | `README.md` | Bitácora histórica día a día de lo hecho, dificultades y soluciones. | **No editar por sesión.** Es memoria histórica, no documentación operativa. |
 | `docs/constitution.md` | Principios innegociables del proyecto (hexagonal, testing purista, minimalismo). | Solo cuando cambian los principios. |
 | `docs/CHANGELOG.md` | Historia de cambios contractuales. | Solo al cerrar versiones o hitos. |
+| `docs/dossier-tecnico.md` | Dossier técnico completo de arquitectura, stack (Go/Echo, Firestore, Docker), referencia API y despliegue GCP. | Solo al cambiar la arquitectura o contratos mayores. |
 | `docs/arquitectura-y-defensa.md` | Porqué arquitectónico, decisiones/tradeoffs y guía Q&A para defensa técnica del proyecto. | Solo cuando cambian decisiones arquitectónicas clave. |
 | `plan.md` | Hoja de ruta operativa para retomar las siguientes sesiones sin reprocesar el plan. | Cuando cambian los pendientes o recetas técnicas. |
 | `odd/task/estado-actual-proyecto.md` | **Único archivo de definición de estado actual** del proyecto (contrato ODD S3). Punto de partida para la siguiente sesión. | Solo cuando cambia el estado base del proyecto. |
