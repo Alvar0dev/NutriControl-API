@@ -83,13 +83,16 @@
 - [done] Documentar proceso, dificultades y decisiones de diseño v1.0.33 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md, estado ODD y todo (commit `b3b7e57`)
 - [done] Verificar corrida CI de `v1.0.33` (`go test -race` + `docker-smoke`) en GitHub Actions tras el push (`gh run view 48968659633` PASS en ambos jobs)
 - [done] Prioridad 1 (antes Opción 2): Auditoría estructurada por `auth_subject` (`clinical_audit` libre de PII en mutaciones `2xx` de `/pacientes*`) y métricas operativas Prometheus (`GET /metrics`, 12 `atomic.Int64` fijos + paridad OpenAPI `31/31`, commit `7176003`, v1.0.34)
-- [done] Documentar proceso, dificultades y decisiones de diseño v1.0.34 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md, estado ODD y todo
-- [pending] Verificar corrida CI de `v1.0.34` (`go test -race` + `docker-smoke`) en GitHub Actions tras el push (`gh run list --limit 3`)
+- [done] Documentar proceso, dificultades y decisiones de diseño v1.0.34 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md, estado ODD y todo (commit `0956705`)
+- [done] Verificar corrida CI de `v1.0.34` (`go test -race` + `docker-smoke`) en GitHub Actions tras el push (`gh run list` run `49261813492` PASS)
+- [done] Crear dossier técnico verificado contra código real en `docs/dossier-tecnico.md` e indexarlo en `PROJECT_INDEX.md` y `docs/organizacion-documentacion.md` (commit `54522ca`, CI run `49266763999` PASS, v1.0.35)
+- [done] Documentar proceso, dificultades y decisiones de diseño v1.0.35 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md, estado ODD y todo
+- [pending] Verificar corrida CI del cierre `v1.0.35` (`go test -race` + `docker-smoke`) en GitHub Actions tras el push (`gh run list --limit 3`)
 - [pending] Opción 1: Smoke test de integración en CI contra Firebase/Firestore Emulator real (`FIRESTORE_EMULATOR_HOST`)
 - [pending] Opción 2: Cuotas distribuidas (Redis/Cloud Armor) o índices compuestos en Firestore si escala el volumen multi-réplica o `SearchPacientes`
 - [pending] Opción 3: Tracing distribuido OpenTelemetry o histogramas de latencia si escala el ecosistema de microservicios
 
 === Estado actual (2026-12-14) ===
 
-Estado git: rama `main` actualizada (`v1.0.34`, `157` tests top-level en verde: `nutricontrol` `87.1%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`; `go vet`, `go build`, `go mod verify`, auditoría read-only y validación OpenAPI `3.0.3` `31/31` rutas + `GET /metrics` + `403` `HS256`/`RS256` PASS; CI `v1.0.33` run `48968659633` PASS en `Go Vet, Test (race) & Build` y `Docker Build & Smoke Test`).
-Pendientes: confirmar CI `v1.0.34` tras el push y elegir siguiente evolución según necesidad (Opción 1: Firestore Emulator real en CI; Opción 2: cuotas distribuidas / índices compuestos Firestore; Opción 3: OpenTelemetry / histogramas).
+Estado git: rama `main` actualizada (`v1.0.35`, `157` tests top-level en verde: `nutricontrol` `87.1%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`; `go vet`, `go build`, `go mod verify`, auditoría read-only y validación OpenAPI `3.0.3` `31/31` rutas + `GET /metrics` + `403` `HS256`/`RS256` PASS; dossier técnico publicado en `docs/dossier-tecnico.md`; CI `v1.0.34` run `49261813492` y `54522ca` run `49266763999` PASS).
+Pendientes: confirmar CI `v1.0.35` tras el push y elegir siguiente evolución según necesidad (Opción 1: Firestore Emulator real en CI; Opción 2: cuotas distribuidas / índices compuestos Firestore; Opción 3: OpenTelemetry / histogramas).

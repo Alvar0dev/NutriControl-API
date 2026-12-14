@@ -1,5 +1,21 @@
 # CHANGELOG.md
 
+## Versión 1.0.35 - 2026-12-14
+
+### Agregado y modificado (`docs`)
+- **Dossier técnico integral de arquitectura, stack, API REST y despliegue GCP ([`docs/dossier-tecnico.md`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/docs/dossier-tecnico.md), commit `54522ca`):**
+  - Creado [`docs/dossier-tecnico.md`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/docs/dossier-tecnico.md) tras auditoría directa del código fuente (`go.mod`, `models/paciente.go`, `handlers/paciente.go`, `main.go`, `auth_jwt.go`, `observability.go`, `pkg/firestore/*`, `Dockerfile`, `.dockerignore` y `.github/workflows/ci.yml`), indexado además en [`PROJECT_INDEX.md`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/PROJECT_INDEX.md) y [`docs/organizacion-documentacion.md`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/docs/organizacion-documentacion.md).
+  - Documenta flujo end-to-end, diagrama Mermaid compatible (`Cloud Run` ↔ `Cloud Firestore`), árbol de responsabilidades, decisiones de diseño en Go/Echo (prioridad `:param`, orden de middlewares, `strictJSONSerializer`/`bindJSONStrict`, `HS256`/`RS256`/JWKS, RBAC `403`, `clinical_audit` y `serverMetrics`), modelado NoSQL en Firestore (`pacientes/{id}/controles`, `Set` vs `Update`, `GetPage` sin índices compuestos, `Ping` y `ErrControlNoEncontrado`), imagen Docker multi-stage (`distroless/static-debian12:nonroot`, `CGO_ENABLED=0`, ~22 MB, `SIGTERM`), superficie preparada para SPA externa (`CORS_ALLOWED_ORIGINS`, `GET /pacientes/page`, OpenAPI `3.0.3`), catálogo completo de endpoints + `3` ejemplos reales Request/Response (`POST /pacientes`, `POST /pacientes/.../controles`, `GET /pacientes/.../imc`), guía de variables/despliegue en Artifact Registry/Cloud Run y trade-offs + hoja de ruta técnica.
+
+### Dificultades encontradas y por qué se construyó así
+- **Alineación estricta con la realidad del código frente a supuestos externos:** al verificar `git ls-files` se constató que el repositorio no incluye frontend (`HTML5`/`CSS3`/`JavaScript`) ni manifiestos IaC de GCP (`Terraform`/`cloudbuild.yaml`) y que su dominio real es nutrición clínica (`Paciente`/`ControlClinico`). En vez de inventar código inexistente, se dejaron explícitas las brechas en el encabezado y se documentaron únicamente los puntos reales preparados en el backend (`CORS_ALLOWED_ORIGINS`, `PORT`, `TRUST_PROXY`, `Dockerfile`, `GCP_PROJECT_ID`, `/health` y `/ready`).
+- **Verificación de IDs, cálculos y timeouts desde fuente antes de ejemplificar:** al leer `MockPacienteRepository.AddControl` y `CreateControlPaciente`/`ReadyCheck` en `handlers/paciente.go`, se corrigió el formato de ejemplos y constantes para reflejar los valores exactos en código (`paciente-101`, `control-1`, `IMC: 22.41` / `22.96`, `readyCheckTimeout = 2 * time.Second`).
+- **Preservación de [`README.md`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/README.md) como histórico congelado y compatibilidad Mermaid:** siguiendo `docs/organizacion-documentacion.md`, no se sobrescribió `README.md`; el dossier se guardó en `docs/dossier-tecnico.md`, con nodos Mermaid entrecomillados sin HTML para renderizado limpio en GitHub e IDEs.
+
+### Verificación
+- **Verificación local:** `go vet ./...` y `go test -count=1 ./...` en verde tras la indexación (`157` tests top-level en `nutricontrol`, `handlers`, `models` y `pkg/firestore`).
+- **CI confirmado en verde:** runs `49261813492` (`0956705`, cierre `v1.0.34`) y `49266763999` (`54522ca`, dossier técnico) en `completed / success`.
+
 ## Versión 1.0.34 - 2026-12-14
 
 ### Agregado y modificado (`feat(obs)`)
