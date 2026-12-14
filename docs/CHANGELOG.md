@@ -1,5 +1,30 @@
 # CHANGELOG.md
 
+## Versión 1.0.34 - 2026-12-14
+
+### Agregado y modificado (`feat(obs)`)
+- **Auditoría estructurada de mutaciones clínicas (`clinical_audit`) y endpoint Prometheus `GET /metrics` sin nuevas dependencias** (commit `7176003`):
+  - Creado [`observability.go`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/observability.go) con `serverMetrics` basado en `12` contadores/gauges atómicos `atomic.Int64` lock-free y de cardinalidad fija (cero mapas ni crecimiento por rutas o IDs dinámicos):
+    - `nutricontrol_http_requests_in_flight` (gauge)
+    - `nutricontrol_http_requests_total{status_class="2xx|3xx|4xx|5xx"}` (counter)
+    - `nutricontrol_auth_failures_total{outcome="unauthorized|forbidden"}` (counter)
+    - `nutricontrol_rate_limit_exceeded_total` (counter)
+    - `nutricontrol_clinical_audit_events_total{method="POST|PUT|PATCH|DELETE"}` (counter)
+  - Middleware `newClinicalAuditMiddleware` ubicado después de `BodyLimit`: registra únicamente mutaciones (`POST`, `PUT`, `PATCH`, `DELETE`) exitosas (`err == nil` y estado `200..299`) sobre rutas `/pacientes*`, emitiendo el evento JSON `clinical_audit` (`slog.Info`) con `9` metadatos (`subject`, `role`, `auth_method`, `method`, `path` sin query string, `route`, `status`, `remote_ip`, `request_id`, con fallback `anonymous`/`none` sin auth) — nunca cuerpos JSON, datos PII clínicos ni secretos.
+  - Cableado en [`main.go`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/main.go): crea un `serverMetrics` por instancia de `newEchoWithConfig`, conecta `newMetricsInFlightMiddleware` y `recordHTTPStatus(v.Status)` dentro de `newRequestLoggerMiddleware`, contabiliza rechazos `401`/`403`/`429` y registra `GET /metrics` (`text/plain; version=0.0.4; charset=utf-8`), protegido por autenticación (`API_KEY` o JWT `viewer`/`nutricionista`/`admin` → `200`; sin credencial → `401`; rol desconocido → `403`) y por `RateLimiter`.
+- **Contrato OpenAPI `3.0.3` y tests ([`docs/openapi.yaml`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/docs/openapi.yaml), [`openapi_test.go`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/openapi_test.go) y [`observability_test.go`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/observability_test.go)):**
+  - Documentado `GET /metrics` (`operationId: getMetrics`, `200 text/plain`, `401`, `403`, `429`) heredando `security` global (`23` paths y `31` operaciones verificadas en `TestOpenAPIContratoParidadRouter` y `TestOpenAPIRespuestasHandlersContraSchemas`).
+  - Añadidos `3` tests top-level en `observability_test.go` (`TestServerMetricsUnidadYConcurrencia` con `20` goroutines, `TestClinicalAuditMiddlewareYMetricasHTTP` y `TestRateLimitMetricsYSinAuthAuditAnonimo`).
+
+### Dificultades encontradas y por qué se construyó así
+- **Conteo completo de respuestas incluyendo rechazos tempranos y panics:** registrar `metrics.recordHTTPStatus(v.Status)` dentro de `newRequestLoggerMiddleware` (`HandleError: true`) junto a `newMetricsInFlightMiddleware` garantiza contabilizar también códigos `401` (`KeyAuth`), `403` (`RBAC`), `413` (`BodyLimit`), `429` (`RateLimiter`) y `500` (`RecoverWithConfig`), algo que un middleware posterior no vería.
+- **Evitar explosión de cardinalidad y fugas PII:** se evitaron etiquetas por ruta dinámica/URL (`map[string]*atomic.Int64`) en favor de `12` campos `atomic.Int64` fijos en memoria, y `newClinicalAuditMiddleware` evalúa explícitamente `isClinicalMutationMethod`, `strings.HasPrefix(c.Path(), "/pacientes")`, `err == nil` y `200 <= status < 300` para no auditar errores `400`/`404`/`500` ni rutas ajenas y no exponer cuerpos ni query strings.
+- **Aislamiento entre pruebas y acceso seguro a `GET /metrics`:** instanciar `newServerMetrics()` dentro de `newEchoWithConfig` (sin estado global compartido) evita contaminación cruzada entre tests; además, dejar `GET /metrics` fuera de `isPublicAuthExempt` permite scraping con rol `viewer` de solo lectura cuando la autenticación está activa sin abrir métricas operativas a internet.
+
+### Verificación
+- **Verificación local y auditoría:** auditoría independiente read-only `PASS` (`2914ad7c`); tras la última edición, `go vet ./...`, `go build ./...`, `go mod verify` y `go test -cover -count=1 ./...` en verde (`157` tests top-level: `nutricontrol` `87.1%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`).
+- **CI v1.0.33 (`b3b7e57`) confirmado en verde:** workflow `48968659633` (`2026-12-12T11:27:11Z`) con `Go Vet, Test (race) & Build` y `Docker Build & Smoke Test` en `success`.
+
 ## Versión 1.0.33 - 2026-12-12
 
 ### Agregado y modificado (`feat(auth)`)

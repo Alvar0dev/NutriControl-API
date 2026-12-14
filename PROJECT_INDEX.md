@@ -24,6 +24,8 @@ nutricontrol/
 ├── main_test.go                   # Tests de arranque, middlewares, timeouts y graceful shutdown.
 ├── auth_jwt.go                    # Validación JWT (HS256/RS256), JWKS RFC 7517, caché y RBAC 403.
 ├── auth_jwt_test.go               # Tests de JWKS, PEM RSA, rotación, cooldown y convivencia HTTP.
+├── observability.go               # Auditoría clinical_audit libre de PII y métricas Prometheus /metrics.
+├── observability_test.go          # Tests unitarios/HTTP de auditoría clínica, concurrencia y /metrics.
 ├── openapi_test.go                # Tests de paridad router y validación JSON/cabeceras contra docs/openapi.yaml.
 ├── Dockerfile                     # Build multi-stage (golang:1.26-alpine → distroless:nonroot).
 ├── .dockerignore                  # Excluye .git, docs, odd, binarios y archivos no-runtime del build.
@@ -49,7 +51,7 @@ nutricontrol/
 ├── docs/
 │   ├── constitution.md            # Principios innegociables (hexagonal, testing, minimalismo).
 │   ├── CHANGELOG.md               # Historia de cambios contractuales.
-│   ├── openapi.yaml               # Contrato estático OpenAPI 3.0.3 (30 operaciones, cero deps).
+│   ├── openapi.yaml               # Contrato estático OpenAPI 3.0.3 (31 operaciones, cero deps).
 │   ├── arquitectura-y-defensa.md  # Decisiones de arquitectura y guía Q&A de defensa técnica.
 │   └── organizacion-documentacion.md  # Mapa de esta documentación y porqué.
 └── odd/
@@ -71,7 +73,7 @@ Lee env vars: `PORT` (default `:8080`), `BODY_LIMIT` (default `"1M"`), `CORS_ALL
 
 - Si mock → `firestore.NewMockPacienteRepository()`.
 - Si real → `firestore.NewPacienteFirestoreRepo(ctx, projectID)` (falla abiertamente si no hay credenciales GCP).
-- Construye Echo vía `loadServerConfig()` + `newEchoWithConfig(repo, cfg)` (`strictJSONSerializer{}`, `e.IPExtractor` según `TRUST_PROXY`, middlewares `RequestID` → `RequestLoggerWithConfig` (`log/slog` JSON sin query strings ni cabeceras auth) → `RecoverWithConfig` → `CORSWithConfig` opcional → `RateLimiterWithConfig` opcional con `Retry-After` eximiendo `OPTIONS`/`GET /health`/`GET /ready` → `KeyAuthWithConfig` opcional (`API_KEY` y/o `jwtValidator` con `HS256`/`RS256`, eximiendo `OPTIONS`/`GET /health`/`GET /ready`/`GET /`) → RBAC `403` opcional (cuando JWT está activo, con evento `auth_forbidden`) → `BodyLimit`, `handlers.SetupRoutes(e, repo)` y `GET /`).
+- Construye Echo vía `loadServerConfig()` + `newEchoWithConfig(repo, cfg)` (`strictJSONSerializer{}`, `e.IPExtractor` según `TRUST_PROXY`, `newServerMetrics()` por instancia, middlewares `RequestID` → `newMetricsInFlightMiddleware` → `RequestLoggerWithConfig` (`log/slog` JSON sin query strings ni cabeceras auth) → `RecoverWithConfig` → `CORSWithConfig` opcional → `RateLimiterWithConfig` opcional con `Retry-After` eximiendo `OPTIONS`/`GET /health`/`GET /ready` → `KeyAuthWithConfig` opcional (`API_KEY` y/o `jwtValidator` con `HS256`/`RS256`, eximiendo `OPTIONS`/`GET /health`/`GET /ready`/`GET /`) → RBAC `403` opcional (cuando JWT está activo, con evento `auth_forbidden`) → `BodyLimit` → `newClinicalAuditMiddleware` (`clinical_audit` libre de PII en mutaciones `2xx` de `/pacientes*`), `handlers.SetupRoutes(e, repo)`, `GET /` y `GET /metrics`).
 - Arranca `*http.Server` (`newServerWithConfig`) con timeouts explícitos (`ReadHeaderTimeout: 5s`, `ReadTimeout: 15s`, `WriteTimeout: 15s`, `IdleTimeout: 60s`) y apagado ordenado (`runServer` / `serve`) ante `SIGINT`/`SIGTERM` con timeout de `10s`.
 
 ### 3.2 Rutas (contrato API)
@@ -108,9 +110,10 @@ Lee env vars: `PORT` (default `:8080`), `BODY_LIMIT` (default `"1M"`), `CORS_ALL
 | GET | `/pacientes/imc/{id}` | GetPacienteIMC | GetByID | 200 OK `RespuestaIMC` `{id, nombre, peso, altura, imc, clasificacion}` / 404 / 400 si sin altura o peso inválido |
 | GET | `/pacientes/{id}/imc` | GetPacienteIMC | GetByID | 200 OK `RespuestaIMC` (alias REST sub-recurso) / 404 / 400 |
 | GET | `/` | (inline echo) | — | 200 "API NutriControl Operativa" |
+| GET | `/metrics` | (inline observability) | — | 200 OK `text/plain; version=0.0.4; charset=utf-8` (métricas Prometheus) |
 
 - `{id}` proviene de `c.Param("id")`.
-- Contrato formal OpenAPI `3.0.3` disponible para clientes e integraciones externas en `docs/openapi.yaml` (`22` paths, `30` operaciones, `BearerAuth` con `bearerFormat: JWT` o `API_KEY` / `ApiKeyHeader`, y `403 Forbidden` en las `27` operaciones protegidas).
+- Contrato formal OpenAPI `3.0.3` disponible para clientes e integraciones externas en `docs/openapi.yaml` (`23` paths, `31` operaciones, `BearerAuth` con `bearerFormat: JWT` o `API_KEY` / `ApiKeyHeader`, y `403 Forbidden` en las `28` operaciones protegidas).
 - Validaciones: `nombre` requerido; `edad` entre 1 y 120; `peso` mayor que 0 y menor o igual a 500; `porcentaje_grasa` entre 0 y 100; `altura` (opcional) entre 0.30 y 2.50 metros si se envía. 400 con `{"error": "..."}` si falta o es inválido.
 - El nombre se normaliza antes de guardar: se eliminan espacios sobrantes y se capitaliza la primera letra de cada palabra (`"  juan perez  "` → `"Juan Perez"`). El nombre compuesto solo por espacios se rechaza con 400 (tanto en `POST`/`PUT` como en `PATCH`).
 
@@ -224,9 +227,9 @@ go vet ./...                     # Verificación estándar
 
 | Área | Estado |
 |------|--------|
-| Código fuente | Servidor HTTP endurecido (`main.go` + `auth_jwt.go`: `PORT`, `BODY_LIMIT`, `CORS_ALLOWED_ORIGINS`, `RATE_LIMIT_RPS`/`RATE_LIMIT_BURST` acotados a `100000` + `Retry-After` en `429`, `API_KEY` con `SHA-256`, `JWT_SECRET` HS256 y `JWT_PUBLIC_KEY`/`JWKS_URL` RS256 opcionales + `JWT_ISSUER`/`JWT_AUDIENCE` + RBAC `403`, `TRUST_PROXY`/`e.IPExtractor`, logging JSON `log/slog` vía `RequestLoggerWithConfig`/`RecoverWithConfig`, `strictJSONSerializer`, timeouts, `graceful shutdown`), CRUD completo de pacientes (`GET/POST/PUT/PATCH/DELETE` soft delete, `restore`, `inactivos`, `PatchPaciente` con validación estricta de tipos), paginación por cursor `StartAfter` (`GetPage` y `GET /pacientes/page`) y controles clínicos (`GET/POST /pacientes/:id/controles`, `GET /pacientes/:id/controles/ultimo`, `GET/PUT/PATCH/DELETE /pacientes/:id/controles/:controlId`, `resumen` con `?desde=&hasta=`, `export`), `GET /health`, `GET /ready` (sonda `ReadinessChecker.Ping` con timeout `2s`), IMC, reporte analítico, alta masiva, búsqueda con filtros/orden/paginación, `stats`, `count`, exportación CSV con `altura`, filtro por edad y validaciones clínicas. |
-| Tests | `go test -cover -count=1 ./...` verde (154 tests top-level: `nutricontrol` 85.3%, `handlers` 88.7%, `models` [no statements], `pkg/firestore` 90.7%, cubriendo paridad 30/30, schemas JSON reales, `HS256`/`RS256`/JWKS y `403` contra `docs/openapi.yaml`). |
-| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` (`actions/checkout@v7` + `actions/setup-go@v7`, Node.js 24, `go test -race -cover -count=1 ./...` + job `docker-smoke`) en verde (runs `45597881616`, `45799288074`, `45982386942`, `46133299193`, `46442775688`, `46647487239`, `46864086014`, `47103824268`, `47329739598`, `47847782005`, `48282790390`, `48527573369` y `48811679197` validando `Docker Build & Smoke Test`). |
+| Código fuente | Servidor HTTP endurecido (`main.go` + `auth_jwt.go` + `observability.go`: `PORT`, `BODY_LIMIT`, `CORS_ALLOWED_ORIGINS`, `RATE_LIMIT_RPS`/`RATE_LIMIT_BURST` acotados a `100000` + `Retry-After` en `429`, `API_KEY` con `SHA-256`, `JWT_SECRET` HS256 y `JWT_PUBLIC_KEY`/`JWKS_URL` RS256 opcionales + `JWT_ISSUER`/`JWT_AUDIENCE` + RBAC `403`, auditoría estructurada `clinical_audit` y endpoint Prometheus `GET /metrics` protegido, `TRUST_PROXY`/`e.IPExtractor`, logging JSON `log/slog` vía `RequestLoggerWithConfig`/`RecoverWithConfig`, `strictJSONSerializer`, timeouts, `graceful shutdown`), CRUD completo de pacientes (`GET/POST/PUT/PATCH/DELETE` soft delete, `restore`, `inactivos`, `PatchPaciente` con validación estricta de tipos), paginación por cursor `StartAfter` (`GetPage` y `GET /pacientes/page`) y controles clínicos (`GET/POST /pacientes/:id/controles`, `GET /pacientes/:id/controles/ultimo`, `GET/PUT/PATCH/DELETE /pacientes/:id/controles/:controlId`, `resumen` con `?desde=&hasta=`, `export`), `GET /health`, `GET /ready` (sonda `ReadinessChecker.Ping` con timeout `2s`), IMC, reporte analítico, alta masiva, búsqueda con filtros/orden/paginación, `stats`, `count`, exportación CSV con `altura`, filtro por edad y validaciones clínicas. |
+| Tests | `go test -cover -count=1 ./...` verde (157 tests top-level: `nutricontrol` 87.1%, `handlers` 88.7%, `models` [no statements], `pkg/firestore` 90.7%, cubriendo paridad 31/31, schemas JSON reales, `HS256`/`RS256`/JWKS, `403`, `clinical_audit` y `GET /metrics` contra `docs/openapi.yaml`). |
+| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` (`actions/checkout@v7` + `actions/setup-go@v7`, Node.js 24, `go test -race -cover -count=1 ./...` + job `docker-smoke`) en verde (runs `45597881616`, `45799288074`, `45982386942`, `46133299193`, `46442775688`, `46647487239`, `46864086014`, `47103824268`, `47329739598`, `47847782005`, `48282790390`, `48527573369`, `48811679197` y `48968659633` validando `Docker Build & Smoke Test`). |
 | Docs | `PROJECT_INDEX.md` consolidado. Contrato estático OpenAPI `3.0.3` en `docs/openapi.yaml`. `odd/task/estado-actual-proyecto.md` vigente. |
 | Seguimiento ODD | `odd/task/estado-actual-proyecto.md` vigente. `feature-c4-search.md` y `feature-b-paginacion-firestore.md` archivados en `odd/tasks/archive/`. |
 | Ignorados | `*.exe`, `*.dll`, `.atl/` vía `.gitignore` (commit `3f78f12`). |
@@ -562,7 +565,15 @@ go vet ./...                     # Verificación estándar
 - **Verificación:** auditoría independiente read-only `PASS`; `go vet ./...`, `go build ./...`, `go mod verify` y `go test -cover -count=1 ./...` verdes (`154` tests top-level: `nutricontrol` `85.3%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`); CI `v1.0.32` run `48811679197` `PASS`.
 - **Commit:** `aa5fcd9` (`feat(auth): agregar soporte JWT RS256, JWKS y validacion iss/aud`).
 
-### 6.36 Dificultades acumuladas y decisiones de diseño
+### 6.36 Feature: Auditoría estructurada de mutaciones clínicas (`clinical_audit`) y métricas Prometheus `GET /metrics` (v1.0.34)
+- **Alcance:** trazabilidad auditable por `subject`/`role`/`auth_method` para mutaciones clínicas exitosas en `/pacientes*` y exposición de métricas operativas Prometheus `0.0.4` en `GET /metrics` con cero dependencias externas nuevas.
+- **Implementación:**
+  - Nuevo archivo [`observability.go`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/observability.go) con `serverMetrics` (12 campos `atomic.Int64` lock-free sin mapas ni cardinalidad dinámica: `inFlight`, `status2xx..5xx`, `authUnauthorized`, `authForbidden`, `rateLimitExceeded`, `auditPOST/PUT/PATCH/DELETE`), `newMetricsInFlightMiddleware` y `newClinicalAuditMiddleware` (solo `POST`/`PUT`/`PATCH`/`DELETE`, `strings.HasPrefix(route, "/pacientes")`, `err == nil` y `200 <= status < 300`, emitiendo `clinical_audit` en `slog.Info` con 9 metadatos libres de PII).
+  - Cableado en [`main.go`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/main.go) (`newRequestLoggerMiddleware` llama `recordHTTPStatus(v.Status)` para capturar también rechazos tempranos `401`/`403`/`413`/`429` y panics `500`, contadores en `RateLimiter`/`KeyAuth`/RBAC, `GET /metrics` protegido por auth y `RateLimiter`), actualización de [`docs/openapi.yaml`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/docs/openapi.yaml) (`GET /metrics`, `23` paths / `31` ops) y pruebas en [`observability_test.go`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/observability_test.go) + [`openapi_test.go`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/openapi_test.go).
+- **Verificación:** auditoría independiente read-only `PASS` (`2914ad7c`); `go vet ./...`, `go build ./...`, `go mod verify` y `go test -cover -count=1 ./...` verdes (`157` tests top-level: `nutricontrol` `87.1%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`); CI `v1.0.33` run `48968659633` `PASS`.
+- **Commit:** `7176003` (`feat(obs): agregar auditoria clinica estructurada y endpoint Prometheus /metrics`).
+
+### 6.37 Dificultades acumuladas y decisiones de diseño
 
 1. **`c.Response().Body.Bytes()` no compila en Echo v4**: Echo v4 eliminó `.Body` de `*echo.Response`. En los tests se lee el cuerpo mediante `c.Response().Writer.(*httptest.ResponseRecorder).Body.Bytes()` (commit `b3754f1`).
 2. **Parámetros de ruta (`c.Param`) vacíos al invocar handlers directo en tests**: Echo v4 guarda `pnames` y `pvalues` en campos no exportados del contexto. Se creó el helper `setParam(c, key, value)` con `reflect` + `unsafe.Pointer` para inyectar parámetros en tests unitarios sin pasar por el router.
@@ -642,6 +653,10 @@ go vet ./...                     # Verificación estándar
 76. **Rotación sin thrashing ni claves zombis en `jwksKeyStore`**: separar `refreshMu` (single-flight en arranque frío) de `mu` (`sync.RWMutex`), aplicar `jwksUnknownKIDCooldown = 30s` cuando la caché vigente no ha expirado, bloquear redirecciones HTTP (`ErrUseLastResponse`) con tope `1 MiB` y purgar claves expiradas en `recordFetchFailure` evita tanto DoS sobre el IdP como aceptación de claves revocadas tras caída de red.
 77. **Rechazo de `http://` remoto en `JWKS_URL` y claves RSA `< 2048` bits**: `validateJWKSURL` restringe HTTP plano únicamente a loopback (`localhost`, `127.0.0.1`, `::1`) e impide credenciales embebidas para evitar MITM y SSRF, mientras `validateRSAPublicKey` bloquea claves débiles de 1024 bits.
 78. **Sincronización completa de `docs/openapi.yaml` (`info.description` + `BearerAuth`)**: al agregar variables asimétricas y fail-closed, la auditoría read-only detectó que `info.description` seguía resumiendo solo `API_KEY` y `JWT_SECRET`, corrigiéndose antes de la verificación final sin añadir dependencias en `go.mod`.
+79. **Registro de métricas HTTP para rechazos tempranos y panics recuperados**: invocar `metrics.recordHTTPStatus(v.Status)` dentro de `newRequestLoggerMiddleware` (`HandleError: true`) junto a `newMetricsInFlightMiddleware` garantiza contabilizar también códigos `401`, `403`, `413`, `429` y `500` antes de alcanzar handlers.
+80. **Cero cardinalidad dinámica ni fugas PII en `serverMetrics` y `clinical_audit`**: usar `12` campos `atomic.Int64` fijos en lugar de mapas por URL impide ataques de memoria por rutas arbitarias, y limitar `newClinicalAuditMiddleware` a mutaciones `2xx` bajo `/pacientes*` registrando únicamente 9 metadatos (`subject`, `role`, `auth_method`, `method`, `path`, `route`, `status`, `remote_ip`, `request_id`) evita registrar cuerpos JSON, PII ni query strings.
+81. **Protección e instanciación aislada de `GET /metrics`**: omitir `/metrics` en `isPublicAuthExempt` exige credencial válida (`401`/`403` si falla, `200` incluso para rol `viewer` de solo lectura para monitoreo seguro), mientras que instanciar `newServerMetrics()` dentro de `newEchoWithConfig` evita contaminación entre tests.
+82. **Paridad `31/31` operaciones en `docs/openapi.yaml` y `openapi_test.go`**: añadir `GET /metrics` en `Sistema` sin `security: []` (heredando auth global con `200 text/plain`, `401`, `403`, `429`) mantiene las mismas 3 rutas públicas y eleva el contrato validado a `23` paths y `31` operaciones.
 
 ## 7. Convenciones de entrega
 
