@@ -76,3 +76,123 @@ jobs:
           test "$(docker wait "$CID")" = "0"
           CONTAINER_LOGS=$(docker logs "$CID" 2>&1)
           printf '%s\n' "$CONTAINER_LOGS" | grep -Fq "servidor detenido correctamente"
+
+  firestore-emulator-smoke:
+    name: Firestore Emulator Integration & Smoke Test
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build API binary for emulator smoke test
+        run: go build -o "$RUNNER_TEMP/nutricontrol-emu" ./main.go
+
+      - name: Run Firestore integration tests & HTTP smoke test against Firestore Emulator
+        run: |
+          set -euo pipefail
+          EMU_CID=$(docker run -d -p 127.0.0.1:8080:8080 \
+            gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators \
+            gcloud emulators firestore start --host-port=0.0.0.0:8080)
+          APP_PID=""
+          APP_LOG="$RUNNER_TEMP/nutricontrol-emu.log"
+          cleanup() {
+            rc=$?
+            if [ -n "$APP_PID" ]; then
+              kill "$APP_PID" >/dev/null 2>&1 || true
+              wait "$APP_PID" >/dev/null 2>&1 || true
+            fi
+            if [ "$rc" -ne 0 ]; then
+              [ -f "$APP_LOG" ] && cat "$APP_LOG" || true
+              [ -n "${EMU_CID:-}" ] && docker logs "$EMU_CID" || true
+            fi
+            [ -n "${EMU_CID:-}" ] && docker rm -f "$EMU_CID" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          emu_ready=0
+          for i in $(seq 1 90); do
+            if [ "$(docker inspect -f '{{.State.Running}}' "$EMU_CID" 2>/dev/null || true)" != "true" ]; then
+              docker logs "$EMU_CID" || true
+              exit 1
+            fi
+            if curl -fsS http://127.0.0.1:8080/ >/dev/null 2>&1; then
+              emu_ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$emu_ready" -ne 1 ]; then
+            docker logs "$EMU_CID" || true
+            exit 1
+          fi
+
+          export FIRESTORE_EMULATOR_HOST=127.0.0.1:8080
+          go test -v -race -count=1 ./pkg/firestore/...
+
+          PORT=18081 \
+          NUTRICONTROL_USE_MOCK=false \
+          GCP_PROJECT_ID=nutricontrol-ci-smoke \
+          API_KEY=ci-emu-key \
+            "$RUNNER_TEMP/nutricontrol-emu" >"$APP_LOG" 2>&1 &
+          APP_PID=$!
+
+          app_ready=0
+          for i in $(seq 1 30); do
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              cat "$APP_LOG" || true
+              docker logs "$EMU_CID" || true
+              exit 1
+            fi
+            if curl -fsS http://127.0.0.1:18081/health >/dev/null 2>&1; then
+              app_ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$app_ready" -ne 1 ]; then
+            cat "$APP_LOG" || true
+            docker logs "$EMU_CID" || true
+            exit 1
+          fi
+
+          HEALTH_BODY=$(curl -fsS http://127.0.0.1:18081/health)
+          printf '%s\n' "$HEALTH_BODY" | grep -Fq '"storage":"firestore"'
+          READY_BODY=$(curl -fsS http://127.0.0.1:18081/ready)
+          printf '%s\n' "$READY_BODY" | grep -Fq '"status":"ready"'
+          printf '%s\n' "$READY_BODY" | grep -Fq '"storage":"firestore"'
+
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/pacientes)" = "401"
+          CREATE_STATUS=$(curl -sS -o "$RUNNER_TEMP/create.json" -w '%{http_code}' \
+            -H 'Authorization: Bearer ci-emu-key' \
+            -H 'Content-Type: application/json' \
+            -d '{"nombre":"Ana Emulator","edad":29,"peso":80.0,"altura":2.00,"porcentaje_grasa":21.0,"notas":"Emulator Smoke"}' \
+            http://127.0.0.1:18081/pacientes)
+          test "$CREATE_STATUS" = "201"
+          PACIENTE_ID=$(jq -er '.id | select(type == "string" and length > 0)' "$RUNNER_TEMP/create.json")
+
+          PAGE_BODY=$(curl -fsS -H 'X-API-Key: ci-emu-key' "http://127.0.0.1:18081/pacientes/page?limit=10")
+          jq -e --arg id "$PACIENTE_ID" '.items | any(.id == $id)' <<< "$PAGE_BODY" >/dev/null
+
+          CONTROL_STATUS=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H 'Authorization: Bearer ci-emu-key' \
+            -H 'Content-Type: application/json' \
+            -d '{"peso":80.0,"porcentaje_grasa":20.5,"notas":"Control Emulator"}' \
+            "http://127.0.0.1:18081/pacientes/$PACIENTE_ID/controles")
+          test "$CONTROL_STATUS" = "201"
+          CONTROLES_BODY=$(curl -fsS -H 'X-API-Key: ci-emu-key' "http://127.0.0.1:18081/pacientes/$PACIENTE_ID/controles")
+          printf '%s\n' "$CONTROLES_BODY" | grep -Fq '"imc":20'
+
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H 'Authorization: Bearer ci-emu-key' "http://127.0.0.1:18081/pacientes/$PACIENTE_ID")" = "204"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer ci-emu-key' "http://127.0.0.1:18081/pacientes/$PACIENTE_ID")" = "404"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Authorization: Bearer ci-emu-key' "http://127.0.0.1:18081/pacientes/$PACIENTE_ID/restore")" = "200"
+
+          kill -TERM "$APP_PID"
+          wait "$APP_PID"
+          APP_PID=""
+          grep -Fq "servidor detenido correctamente" "$APP_LOG"
