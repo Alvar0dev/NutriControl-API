@@ -3,11 +3,13 @@ package firestore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -158,6 +160,9 @@ func (s *fakeFirestoreServer) RunQuery(req *firestorepb.RunQueryRequest, stream 
 				return matched[i] < matched[j]
 			})
 		}
+	} else {
+		// Cloud Firestore ordena las consultas sin OrderBy explícito por DocumentID (__name__) ascendente.
+		sort.Strings(matched)
 	}
 
 	if sq != nil && sq.GetStartAt() != nil && len(sq.GetStartAt().GetValues()) > 0 {
@@ -209,12 +214,20 @@ func (s *fakeFirestoreServer) RunQuery(req *firestorepb.RunQueryRequest, stream 
 	return nil
 }
 
+var emulatorProjectSeq atomic.Int64
+
+// nextEmulatorProjectID genera un ID de proyecto GCP único y válido para aislar
+// cada test cuando se ejecuta contra FIRESTORE_EMULATOR_HOST.
+func nextEmulatorProjectID() string {
+	return fmt.Sprintf("test-%d-%d", time.Now().UnixNano()%1_000_000_000, emulatorProjectSeq.Add(1))
+}
+
 func newTestFirestoreRepo(t *testing.T) *PacienteFirestoreRepo {
 	t.Helper()
 	ctx := context.Background()
 
 	if os.Getenv("FIRESTORE_EMULATOR_HOST") != "" {
-		repo, err := NewPacienteFirestoreRepo(ctx, "test-project")
+		repo, err := NewPacienteFirestoreRepo(ctx, nextEmulatorProjectID())
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = repo.client.Close() })
 		return repo
@@ -276,12 +289,18 @@ func TestFirestoreRepoCRUDYGetAllPaginado(t *testing.T) {
 	assert.Equal(t, 1.68, obtenido.Altura)
 	assert.Nil(t, obtenido.DeletedAt)
 
-	// GetAll con limit y offset
+	// GetAll completo devuelve los 3 pacientes (el orden por DocumentID en Firestore real puede diferir del de creación)
+	todos, err := repo.GetAll(ctx, 0, 0)
+	require.NoError(t, err)
+	require.Len(t, todos, 3)
+	assert.ElementsMatch(t, []string{p1.ID, p2.ID, p3.ID}, []string{todos[0].ID, todos[1].ID, todos[2].ID})
+
+	// GetAll con limit y offset respeta el corte sobre el orden devuelto por el backend
 	pagina, err := repo.GetAll(ctx, 2, 1)
 	require.NoError(t, err)
 	require.Len(t, pagina, 2)
-	assert.Equal(t, p2.ID, pagina[0].ID)
-	assert.Equal(t, p3.ID, pagina[1].ID)
+	assert.Equal(t, todos[1].ID, pagina[0].ID)
+	assert.Equal(t, todos[2].ID, pagina[1].ID)
 
 	// Offset fuera de rango
 	vacio, err := repo.GetAll(ctx, 5, 10)
@@ -330,12 +349,16 @@ func TestFirestoreRepoSoftDeleteYRestore(t *testing.T) {
 	err = repo.Delete(ctx, p2.ID)
 	assert.Error(t, err)
 
-	// GetAll filtra DeletedAt != nil antes de paginar: limit=2 offset=0 -> [p1, p3]
+	// GetAll filtra DeletedAt != nil antes de paginar: limit=2 offset=0 -> {p1, p3}
 	activos, err := repo.GetAll(ctx, 2, 0)
 	require.NoError(t, err)
 	require.Len(t, activos, 2)
-	assert.Equal(t, p1.ID, activos[0].ID)
-	assert.Equal(t, p3.ID, activos[1].ID)
+	assert.ElementsMatch(t, []string{p1.ID, p3.ID}, []string{activos[0].ID, activos[1].ID})
+
+	unActivo, err := repo.GetAll(ctx, 1, 1)
+	require.NoError(t, err)
+	require.Len(t, unActivo, 1)
+	assert.Equal(t, activos[1].ID, unActivo[0].ID)
 
 	// GetInactivos devuelve únicamente p2 con DeletedAt != nil
 	inactivos, err := repo.GetInactivos(ctx)
@@ -588,4 +611,15 @@ func TestFirestoreRepoPing(t *testing.T) {
 	repoCerrado := newTestFirestoreRepo(t)
 	require.NoError(t, repoCerrado.client.Close())
 	assert.Error(t, repoCerrado.Ping(ctx))
+}
+
+func TestNextEmulatorProjectIDUnicoYValido(t *testing.T) {
+	id1 := nextEmulatorProjectID()
+	id2 := nextEmulatorProjectID()
+	assert.NotEqual(t, id1, id2)
+	for _, id := range []string{id1, id2} {
+		assert.GreaterOrEqual(t, len(id), 6)
+		assert.LessOrEqual(t, len(id), 30)
+		assert.True(t, strings.HasPrefix(id, "test-"))
+	}
 }
