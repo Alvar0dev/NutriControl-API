@@ -1,5 +1,28 @@
 # CHANGELOG.md
 
+## Versión 1.0.36 - 2026-12-15
+
+### Agregado y modificado (`test(firestore)`, `ci`)
+- **Aislamiento de proyecto y orden `__name__` en [`pkg/firestore/repo_test.go`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/pkg/firestore/repo_test.go) (commit `3310f0e`):**
+  - `fakeFirestoreServer.RunQuery` ahora ordena `matched` por `DocumentID` (`sort.Strings(matched)`) cuando no recibe `OrderBy` explícito, replicando el orden por defecto `__name__` ascendente de Cloud Firestore.
+  - Agregado `nextEmulatorProjectID()` (respaldado por `emulatorProjectSeq` `atomic.Int64`) para asignar un proyecto GCP único y válido (`test-<nanos>-<seq>`) a cada `newTestFirestoreRepo(t)` cuando `FIRESTORE_EMULATOR_HOST` está definido, evitando contaminación cruzada entre tests en un mismo emulador; cubierto por `TestNextEmulatorProjectIDUnicoYValido`.
+  - Actualizados `TestFirestoreRepoCRUDYGetAllPaginado` y `TestFirestoreRepoSoftDeleteYRestore` para validar conjuntos con `assert.ElementsMatch` y cortes relativos (`todos[1:3]`, `activos[1].ID`) sin depender del orden de creación sobre IDs aleatorios de Firestore.
+- **Job `firestore-emulator-smoke` en [`.github/workflows/ci.yml`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/.github/workflows/ci.yml) (commit `e7d3325`):**
+  - Ejecuta `needs: test` en `ubuntu-latest` (`permissions: contents: read`, `actions/checkout@v7` y `actions/setup-go@v7` Node.js 24).
+  - Levanta el contenedor oficial `gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators` (`gcloud emulators firestore start --host-port=0.0.0.0:8080`) con `trap cleanup EXIT` (volcando logs del servicio y del emulador ante cualquier error).
+  - Ejecuta `go test -v -race -count=1 ./pkg/firestore/...` con `FIRESTORE_EMULATOR_HOST=127.0.0.1:8080`.
+  - Arranca el binario real compilado (`NUTRICONTROL_USE_MOCK=false`, `GCP_PROJECT_ID=nutricontrol-ci-smoke`, `API_KEY=ci-emu-key`, `PORT=18081`) y verifica end-to-end `/health` (`"storage":"firestore"`), `/ready` (`"status":"ready"` y `"storage":"firestore"`), `401` sin credencial, `POST /pacientes` (`201` + `.id` validado con `jq -er`), `GET /pacientes/page`, `POST`/`GET /pacientes/:id/controles` (`"imc":20`), `DELETE` (`204`), `GET` (`404`), `POST .../restore` (`200`) y apagado ordenado por `SIGTERM` (`"servidor detenido correctamente"`).
+
+### Dificultades encontradas y por qué se construyó así
+- **Fallas latentes en `repo_test.go` frente al emulador real (`test-project` compartido y orden de inserción):** al auditar `repo_test.go` antes de habilitar el emulador en CI, se detectó que todos los tests usaban `"test-project"` y que `TestFirestoreRepoCRUDYGetAllPaginado` y `TestFirestoreRepoSoftDeleteYRestore` asumían orden de inserción en `GetAll`, cuando Cloud Firestore real ordena `col.Documents(ctx)` por `__name__` sobre IDs aleatorios. Alinear `fakeFirestoreServer.RunQuery` con `__name__` ascendente reprodujo inmediatamente el fallo (`RED`) en local y permitió validar `nextEmulatorProjectID()`, `ElementsMatch` y las ventanas relativas sobre `todos`/`activos`.
+- **Contenedor oficial `:emulators` frente a `gcloud` `apt`/JDK en runner:** en `ubuntu-24.04` el `gcloud` instalado vía `apt` deshabilita `gcloud components install` y el emulador moderno exige Java 21+. Inspeccionando `GoogleCloudPlatform/cloud-sdk-docker` (`emulators/Dockerfile`) se verificó que `gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators` ya incluye `openjdk-25-jre-headless` y `cloud-firestore-emulator`, evitando acciones externas y avisos de Node.js 20.
+- **Evitar fallback silencioso a mock y `SIGPIPE` en shell estricto:** como `main.go` cae a `mock` con `slog.Warn` si falla la inicialización de Firestore, el smoke test comprueba explícitamente `"storage":"firestore"` en `/health` y `/ready`. En bash bajo `set -euo pipefail`, se evitaron `grep -q` en pipelines (`docker inspect`) y extracciones frágiles por `sed`, usando `jq -er` y here-strings (`<<<`).
+- **Aislamiento ODD y verificación local limitada:** se separó `3310f0e` (`test(firestore)`) de `e7d3325` (`ci`, `Risk: item 5`). Por ausencia de Docker daemon activo y JDK 21+ en Windows local (`java` 17), la corrida real contra `google-cloud-cli:emulators` y `-race` queda para confirmación en GitHub Actions tras el push.
+
+### Verificación
+- **Verificación local y auditoría:** auditoría independiente read-only `PASS` (`Risk: item 5`); tras la última edición, `go vet ./...`, `go build ./...`, `go test -cover -count=1 ./...` (`158` tests top-level: `nutricontrol` `87.1%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`), `go mod verify` y validación YAML de `.github/workflows/ci.yml` (`CI YAML PASS: jobs=3 [test docker-smoke firestore-emulator-smoke]`) en verde.
+- **CI v1.0.35 (`4f4aa77`) confirmado en verde:** run `49276586671` (`Go Vet, Test (race) & Build` `28s` + `Docker Build & Smoke Test` `39s`, `success`).
+
 ## Versión 1.0.35 - 2026-12-14
 
 ### Agregado y modificado (`docs`)
