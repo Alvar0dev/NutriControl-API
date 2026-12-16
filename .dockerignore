@@ -11,3 +11,4 @@ todo
 *.dll
 Dockerfile
 .dockerignore
+cloudbuild.yaml
