@@ -27,6 +27,8 @@ nutricontrol/
 ├── observability.go               # Auditoría clinical_audit libre de PII y métricas Prometheus /metrics.
 ├── observability_test.go          # Tests unitarios/HTTP de auditoría clínica, concurrencia y /metrics.
 ├── openapi_test.go                # Tests de paridad router y validación JSON/cabeceras contra docs/openapi.yaml.
+├── cloudbuild.yaml                # Pipeline Cloud Build -> Artifact Registry + Cloud Run.
+├── cloudbuild_test.go             # Validación estática YAML, sustituciones y sondas de cloudbuild.yaml.
 ├── Dockerfile                     # Build multi-stage (golang:1.26-alpine → distroless:nonroot).
 ├── .dockerignore                  # Excluye .git, docs, odd, binarios y archivos no-runtime del build.
 ├── go.mod / go.sum                # Módulo `nutricontrol`.
@@ -185,10 +187,11 @@ go mod tidy            # Limpia go.mod/go.sum
 
 ### 5.2 Build / Run
 ```bash
-go build -o nutricontrol.exe ./main.go   # Windows
-go run ./...                              # Ejecuta main.go (puerto :8080)
+go build -o nutricontrol.exe .           # Windows (paquete main completo)
+go run ./...                              # Ejecuta el paquete main (puerto :8080)
 docker build -t nutricontrol-api .        # Imagen multi-stage distroless:nonroot (~22 MB)
 docker run -p 8080:8080 -e NUTRICONTROL_USE_MOCK=true nutricontrol-api
+gcloud builds submit --config=cloudbuild.yaml --project=<GCP_PROJECT_ID>
 ```
 
 ### 5.3 Testing
@@ -229,8 +232,8 @@ go vet ./...                     # Verificación estándar
 | Área | Estado |
 |------|--------|
 | Código fuente | Servidor HTTP endurecido (`main.go` + `auth_jwt.go` + `observability.go`: `PORT`, `BODY_LIMIT`, `CORS_ALLOWED_ORIGINS`, `RATE_LIMIT_RPS`/`RATE_LIMIT_BURST` acotados a `100000` + `Retry-After` en `429`, `API_KEY` con `SHA-256`, `JWT_SECRET` HS256 y `JWT_PUBLIC_KEY`/`JWKS_URL` RS256 opcionales + `JWT_ISSUER`/`JWT_AUDIENCE` + RBAC `403`, auditoría estructurada `clinical_audit` y endpoint Prometheus `GET /metrics` protegido, `TRUST_PROXY`/`e.IPExtractor`, logging JSON `log/slog` vía `RequestLoggerWithConfig`/`RecoverWithConfig`, `strictJSONSerializer`, timeouts, `graceful shutdown`), CRUD completo de pacientes (`GET/POST/PUT/PATCH/DELETE` soft delete, `restore`, `inactivos`, `PatchPaciente` con validación estricta de tipos), paginación por cursor `StartAfter` (`GetPage` y `GET /pacientes/page`) y controles clínicos (`GET/POST /pacientes/:id/controles`, `GET /pacientes/:id/controles/ultimo`, `GET/PUT/PATCH/DELETE /pacientes/:id/controles/:controlId`, `resumen` con `?desde=&hasta=`, `export`), `GET /health`, `GET /ready` (sonda `ReadinessChecker.Ping` con timeout `2s`), IMC, reporte analítico, alta masiva, búsqueda con filtros/orden/paginación, `stats`, `count`, exportación CSV con `altura`, filtro por edad y validaciones clínicas. |
-| Tests | `go test -cover -count=1 ./...` verde (158 tests top-level: `nutricontrol` 87.1%, `handlers` 88.7%, `models` [no statements], `pkg/firestore` 90.7%, cubriendo paridad 31/31, schemas JSON reales, `HS256`/`RS256`/JWKS, `403`, `clinical_audit`, `GET /metrics` y aislamiento/orden `__name__` para Firestore Emulator). |
-| Build / CI | `go build ./...`, `go vet ./...` y contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) verificados. Workflow CI `.github/workflows/ci.yml` (`actions/checkout@v7` + `actions/setup-go@v7`, Node.js 24, `go test -race -cover -count=1 ./...` + jobs `docker-smoke` y `firestore-emulator-smoke`) en verde hasta `v1.0.35` (runs `45597881616`, `45799288074`, `45982386942`, `46133299193`, `46442775688`, `46647487239`, `46864086014`, `47103824268`, `47329739598`, `47847782005`, `48282790390`, `48527573369`, `48811679197`, `48968659633`, `49261813492`, `49266763999` y `49276586671`); `firestore-emulator-smoke` pendiente de primera corrida CI tras push. |
+| Tests | `go test -cover -count=1 ./...` verde (159 tests top-level: `nutricontrol` 87.1%, `handlers` 88.7%, `models` [no statements], `pkg/firestore` 90.7%, cubriendo paridad 31/31, schemas JSON reales, `HS256`/`RS256`/JWKS, `403`, `clinical_audit`, `GET /metrics`, aislamiento/orden `__name__` para Firestore Emulator y contrato `cloudbuild.yaml`). |
+| Build / CI | `go build ./...`, `go vet ./...`, contenedor Docker multi-stage (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, ~22 MB) y manifiesto `cloudbuild.yaml` (`Artifact Registry` + `Cloud Run`) verificados. Workflow CI `.github/workflows/ci.yml` (`actions/checkout@v7` + `actions/setup-go@v7`, Node.js 24, `go test -race -cover -count=1 ./...` + `docker-smoke` + `firestore-emulator-smoke`) en verde en `test` y `docker-smoke` hasta `v1.0.36` (run `49512782936`); fallo de `go build ... ./main.go` en `firestore-emulator-smoke` corregido a `.` en `be5fb71` (pendiente de confirmación tras push). |
 | Docs | `PROJECT_INDEX.md` consolidado. Contrato estático OpenAPI `3.0.3` en `docs/openapi.yaml`. Dossier integral en `docs/dossier-tecnico.md`. `odd/task/estado-actual-proyecto.md` vigente. |
 | Seguimiento ODD | `odd/task/estado-actual-proyecto.md` vigente. `feature-c4-search.md` y `feature-b-paginacion-firestore.md` archivados en `odd/tasks/archive/`. |
 | Ignorados | `*.exe`, `*.dll`, `.atl/` vía `.gitignore` (commit `3f78f12`). |
@@ -587,7 +590,14 @@ go vet ./...                     # Verificación estándar
   - [`.github/workflows/ci.yml`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/.github/workflows/ci.yml) (`e7d3325`): nuevo job `firestore-emulator-smoke` (`needs: test`, `ubuntu-latest`, `permissions: contents: read`, `actions/checkout@v7` y `actions/setup-go@v7`) que levanta `gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators` (`gcloud emulators firestore start --host-port=0.0.0.0:8080`), ejecuta `go test -v -race -count=1 ./pkg/firestore/...` con `FIRESTORE_EMULATOR_HOST=127.0.0.1:8080` y corre el binario con `NUTRICONTROL_USE_MOCK=false`, `GCP_PROJECT_ID=nutricontrol-ci-smoke` y `API_KEY=ci-emu-key` validando `/health` y `/ready` (`"storage":"firestore"`), `401`, `POST /pacientes` (`201` + `jq -er`), `GET /pacientes/page`, `POST`/`GET .../controles` (`"imc":20`), `DELETE` (`204`), `GET` (`404`), `POST .../restore` (`200`) y `SIGTERM` (`"servidor detenido correctamente"`).
 - **Verificación:** auditoría independiente read-only `PASS` (`Risk: item 5`); `go vet ./...`, `go build ./...`, `go mod verify`, `go test -cover -count=1 ./...` (`158` tests top-level: `87.1%` / `88.7%` / `[no statements]` / `90.7%`) y validación YAML (`CI YAML PASS: jobs=3`) verdes; CI `v1.0.35` run `49276586671` `PASS` (`28s` + `39s`).
 
-### 6.39 Dificultades acumuladas y decisiones de diseño
+### 6.39 Feature: Fix CI `go build .` en `firestore-emulator-smoke` y pipeline Cloud Build → Cloud Run (v1.0.37)
+- **Alcance:** corregir el fallo de compilación `./main.go` detectado en CI `49512782936` sobre `firestore-emulator-smoke` y añadir el pipeline reproducible de despliegue [`cloudbuild.yaml`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/cloudbuild.yaml) hacia Artifact Registry + Cloud Run.
+- **Implementación:**
+  - [`.github/workflows/ci.yml`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/.github/workflows/ci.yml) (`be5fb71`): actualizado `go build -o "$RUNNER_TEMP/nutricontrol-emu" ./main.go` → `.` para compilar `main.go`, `auth_jwt.go` y `observability.go` juntos (alineado con `Dockerfile` y actualizado también en `AGENTS.md` / `PROJECT_INDEX.md`).
+  - [`cloudbuild.yaml`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/cloudbuild.yaml), [`.dockerignore`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/.dockerignore) y [`cloudbuild_test.go`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/cloudbuild_test.go) (`aff9662`): pipeline `go-vet-test` → `docker-build` → `docker-push` → `cloud-run-deploy` con `${BUILD_ID}`, `TRUST_PROXY=true`, `GCP_PROJECT_ID=${PROJECT_ID}`, Secret Manager (`--set-secrets`), sondas `/ready` y `/health`, `12` sustituciones string y `CLOUD_LOGGING_ONLY`; validado en `TestCloudBuildConfigValida` (con `go.yaml.in/yaml/v3` solo en tests, sin modificar `go.mod`).
+- **Verificación:** auditoría independiente read-only `PASS` (`Risk: item 5`); `go vet ./...`, `go build ./...`, `go mod verify`, `go test -cover -count=1 ./...` (`159` tests top-level: `87.1%` / `88.7%` / `[no statements]` / `90.7%`) y validación YAML (`CI YAML PASS: jobs=3`) verdes.
+
+### 6.40 Dificultades acumuladas y decisiones de diseño
 
 1. **`c.Response().Body.Bytes()` no compila en Echo v4**: Echo v4 eliminó `.Body` de `*echo.Response`. En los tests se lee el cuerpo mediante `c.Response().Writer.(*httptest.ResponseRecorder).Body.Bytes()` (commit `b3754f1`).
 2. **Parámetros de ruta (`c.Param`) vacíos al invocar handlers directo en tests**: Echo v4 guarda `pnames` y `pvalues` en campos no exportados del contexto. Se creó el helper `setParam(c, key, value)` con `reflect` + `unsafe.Pointer` para inyectar parámetros en tests unitarios sin pasar por el router.
@@ -678,6 +688,10 @@ go vet ./...                     # Verificación estándar
 87. **Contenedor oficial `google-cloud-cli:emulators` frente a `gcloud` `apt` y requisito de Java 21+**: en `ubuntu-24.04` el `gcloud` instalado vía `apt` bloquea `gcloud components install` y el emulador moderno requiere Java 21+; se verificó vía `gh api` sobre `GoogleCloudPlatform/cloud-sdk-docker` que `gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators` ya trae `openjdk-25-jre-headless` y `cloud-firestore-emulator`, evitando acciones externas y avisos Node.js 20.
 88. **Protección contra fallback silencioso a mock y `SIGPIPE` en shell CI**: dado que `main.go` cae a `mock` si falla Firestore, `firestore-emulator-smoke` verifica `"storage":"firestore"` en `/health` y `/ready`; además reemplaza `grep -q` en pipeline (`docker inspect`) y parseo por `sed` usando `jq -er` y here-strings (`<<<`) bajo `set -euo pipefail`.
 89. **Aislamiento ODD de `Risk: item 5` y validación pendiente en Linux CI**: se separó `pkg/firestore/repo_test.go` (`3310f0e`) de `.github/workflows/ci.yml` (`e7d3325`); como en Windows local falta Docker daemon activo y JDK 21+ (`java` 17), la primera ejecución real contra el contenedor del emulador queda pendiente de confirmación en GitHub Actions tras el push.
+90. **Compilación de archivo suelto `./main.go` frente a paquete `.` tras dividir `package main`**: al pasar `./main.go` en `ci.yml` (`49512782936`), Go omitió `auth_jwt.go` y `observability.go`; usar `.` compila el paquete completo (igual que `Dockerfile`) y evita el error incluso al añadir nuevos archivos en raíz.
+91. **Inmutabilidad con `${BUILD_ID}` frente a `$COMMIT_SHA` vacío en `gcloud builds submit`**: en envíos manuales sin trigger Git, `$COMMIT_SHA` llega vacío; `${BUILD_ID}` garantiza tags válidos siempre, y ejecutar `docker-push` antes de `cloud-run-deploy` asegura disponibilidad previa de la imagen en Artifact Registry.
+92. **Detección de enteros sin comillas en `substitutions` dentro de `cloudbuild_test.go`**: `yaml.v3` convierte silenciosamente enteros a `string` al decodificar en `map[string]string`, ocultando errores de esquema de Cloud Build; inspeccionar los tipos crudos en `rawTree` evita esa trampa en tests.
+93. **Exclusión de `cloudbuild.yaml` en `.dockerignore` y verificación CLI offline**: excluir `cloudbuild.yaml` del contexto Docker preserva la caché de capas Go sin afectar a `go test ./...` fuera de Docker; los flags de `gcloud run deploy` se verificaron contra `gcloud run deploy --help` (`594.0.1`), quedando la corrida en GCP Cloud Build para entorno real con proyecto/Secret Manager.
 
 ## 7. Convenciones de entrega
 

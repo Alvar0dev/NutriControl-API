@@ -2,7 +2,7 @@
 
 Backend REST stateless escrito en **Go 1.26.1** con **Echo v4.16.0** para la gestión clínica de pacientes, cálculo antropométrico (IMC OMS), historial de controles evolutivos y exportación tabular (CSV RFC 4180). Implementa una **Arquitectura Hexagonal (Puertos y Adaptadores) minimalista** con persistencia intercambiable entre **Google Cloud Firestore** y un **repositorio concurrente en memoria**, empaquetado en imagen **Docker multi-stage (`distroless:nonroot`)** listo para ejecutarse en **Google Cloud Run**.
 
-> **Alcance verificado del repositorio (estado v1.0.34, 157 tests top-level, CI `48968659633` PASS):** este repositorio contiene únicamente el servicio backend REST API y su suite de contratos/pruebas. No incluye código frontend (`HTML5`/`CSS3`/`JavaScript`) ni manifiestos IaC de GCP (`Terraform`/`cloudbuild.yaml`); la capa cliente desacoplada y el despliegue en Artifact Registry / Cloud Run se documentan sobre los puntos de integración reales expuestos por el código (`CORS`, OpenAPI `3.0.3`, `PORT`, `TRUST_PROXY`, sondas HTTP y `Dockerfile`).
+> **Alcance verificado del repositorio (estado v1.0.37, 159 tests top-level):** este repositorio contiene el servicio backend REST API, su suite de contratos/pruebas, el workflow CI (`.github/workflows/ci.yml`) y el pipeline de entrega Cloud Build → Artifact Registry / Cloud Run (`cloudbuild.yaml`). No incluye código frontend (`HTML5`/`CSS3`/`JavaScript`) ni módulos Terraform; la capa cliente desacoplada se documenta sobre los puntos de integración reales expuestos por el código (`CORS`, OpenAPI `3.0.3`, `PORT`, `TRUST_PROXY`, sondas HTTP, `Dockerfile` y `cloudbuild.yaml`).
 
 ---
 
@@ -70,9 +70,11 @@ NutriControl-API/
 ├── auth_jwt_test.go                 # Tests de PEM RSA, JWKS, rotación de kid, anti-DoS, alg confusion y fail-closed
 ├── observability_test.go            # Tests de concurrencia en métricas, /metrics protegido y auditoría sin PII
 ├── openapi_test.go                  # Validación automática de paridad OpenAPI <-> router y payloads JSON reales
+├── cloudbuild.yaml                  # Pipeline Cloud Build: go vet/test, docker build/push y gcloud run deploy
+├── cloudbuild_test.go               # Validación YAML estática de cloudbuild.yaml, sustituciones y sondas
 ├── Dockerfile                       # Build multi-etapa: golang:1.26-alpine -> distroless/static-debian12:nonroot
-├── .dockerignore                    # Exclusión de docs, .git, binarios y archivos no-runtime de la imagen
-├── .github/workflows/ci.yml         # Pipeline CI: go vet, go test -race -cover, go build y docker-smoke
+├── .dockerignore                    # Exclusión de docs, .git, binarios, cloudbuild.yaml y archivos no-runtime
+├── .github/workflows/ci.yml         # Pipeline CI: go vet, go test -race -cover, go build, docker-smoke y firestore-emulator-smoke
 └── go.mod / go.sum                  # Dependencias mínimas del módulo `nutricontrol` (Go 1.26.1)
 ```
 
@@ -292,7 +294,7 @@ go run .
 
 ### Construcción Docker y despliegue estándar en GCP (Artifact Registry + Cloud Run)
 
-*(El repositorio provee el `Dockerfile` optimizado y la lectura de variables; los comandos `gcloud` siguientes describen el flujo estándar de publicación hacia GCP al no existir manifiestos de despliegue en el repo.)*
+*(El repositorio provee el `Dockerfile` optimizado, la lectura de variables y el pipeline automatizado en [`cloudbuild.yaml`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/cloudbuild.yaml) —ejecutable vía `gcloud builds submit --config=cloudbuild.yaml --project=<GCP_PROJECT_ID>`—; los comandos `gcloud` siguientes muestran también el flujo manual equivalente.)*
 
 ```bash
 # 1. Construir y probar imagen local igual que en CI (docker-smoke)
@@ -334,7 +336,7 @@ gcloud run deploy nutricontrol-api \
 
 ### Hoja de ruta técnica para escalar
 
-1. **Integración real en CI contra Firestore Emulator:** incorporar un servicio/contenedor de Firestore Emulator en `.github/workflows/ci.yml` usando `FIRESTORE_EMULATOR_HOST` junto al flujo actual (`fakeFirestoreServer` gRPC + `docker-smoke`).
+1. **Integración en CI contra Firestore Emulator:** implementada en [`.github/workflows/ci.yml`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/.github/workflows/ci.yml) (job `firestore-emulator-smoke` usando `FIRESTORE_EMULATOR_HOST` junto a `fakeFirestoreServer` gRPC y `docker-smoke`).
 2. **Cuotas distribuidas en escenarios multi-réplica:** externalizar `middleware.RateLimiterStore` detrás de un adaptador opcional (`REDIS_URL` con política explícita fail-open/fail-closed) o delegar el rate limiting perimetral a Google Cloud Armor delante de Cloud Run.
 3. **Escalado de búsqueda clínica e índices compuestos:** definir `firestore.indexes.json` y mover filtros numéricos por rango (`edad`, `peso`) hacia consultas indexadas de Firestore si el padrón clínico crece por encima del filtrado cómodo en memoria.
 4. **Observabilidad distribuida bajo demanda:** incorporar histogramas de latencia y trazas OpenTelemetry únicamente cuando el sistema evolucione hacia múltiples servicios o gateways intermedios.

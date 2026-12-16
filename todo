@@ -90,12 +90,16 @@
 - [done] Verificar corrida CI del cierre `v1.0.35` (`go test -race` + `docker-smoke`) en GitHub Actions (`gh run view 49276586671` PASS: `Go Vet, Test (race) & Build` 28s + `Docker Build & Smoke Test` 39s)
 - [done] Opción 1: Smoke test de integración en CI contra Firestore Emulator real (`FIRESTORE_EMULATOR_HOST`, aislamiento por proyecto y orden `__name__` en `pkg/firestore/repo_test.go` commit `3310f0e` + job `firestore-emulator-smoke` con `gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators` en `.github/workflows/ci.yml` commit `e7d3325`, v1.0.36)
 - [done] Documentar proceso, dificultades y decisiones de diseño v1.0.36 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, plan.md, estado ODD y todo
-- [pending] Verificar primera corrida CI de `v1.0.36` (`test`, `docker-smoke` y `firestore-emulator-smoke`) en GitHub Actions tras el push (`gh run list --limit 3`)
-- [pending] Opción 1: Cuotas distribuidas (Redis/Cloud Armor) o índices compuestos en Firestore (`firestore.indexes.json`) si escala el volumen multi-réplica o `SearchPacientes`
-- [pending] Opción 2: Tracing distribuido OpenTelemetry o histogramas de latencia si escala el ecosistema de microservicios
-- [pending] Opción 3: Manifiestos IaC / pipeline de despliegue Cloud Run + Artifact Registry (`cloudbuild.yaml` o Terraform) si se prepara despliegue productivo
+- [done] Verificar primera corrida CI de `v1.0.36` (`gh run view 49512782936`: `test` `23s` y `docker-smoke` `50s` PASS; `firestore-emulator-smoke` falló en `go build ... ./main.go`)
+- [done] Prioridad 0: Fix `go build .` en job `firestore-emulator-smoke` (`.github/workflows/ci.yml` commit `be5fb71`) y actualizar comando `./main.go` → `.` en `AGENTS.md` / `PROJECT_INDEX.md`
+- [done] Opción 1: Pipeline Cloud Build → Artifact Registry + Cloud Run (`cloudbuild.yaml`, `.dockerignore` y `cloudbuild_test.go`, commit `aff9662`, v1.0.37)
+- [done] Documentar proceso, dificultades y decisiones de diseño v1.0.37 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, dossier-tecnico.md, plan.md, estado ODD y todo
+- [pending] Verificar corrida CI de `v1.0.37` (`test`, `docker-smoke` y `firestore-emulator-smoke` en verde tras `be5fb71`) en GitHub Actions (`gh run list --limit 3`)
+- [pending] Opción 1: Histogramas de latencia HTTP en `/metrics` (buckets Prometheus lock-free con `atomic.Int64`, cero deps) o tracing distribuido OpenTelemetry
+- [pending] Opción 2: Cuotas distribuidas (Redis/Cloud Armor) o índices compuestos en Firestore (`firestore.indexes.json`) si escala el volumen multi-réplica o `SearchPacientes`
+- [pending] Opción 3: Ejecutar/validar `cloudbuild.yaml` en un proyecto GCP real con Artifact Registry, Secret Manager y Cloud Run
 
-=== Estado actual (2026-12-15) ===
+=== Estado actual (2026-12-16) ===
 
-Estado git: rama `main` actualizada (`v1.0.36`, commits `3310f0e` y `e7d3325` + cierre documental, `158` tests top-level en verde: `nutricontrol` `87.1%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`; `go vet`, `go build`, `go mod verify`, validación YAML `ci.yml` y auditoría read-only `PASS`; CI `v1.0.35` run `49276586671` PASS).
-Pendientes: confirmar primera corrida real de `firestore-emulator-smoke` (`v1.0.36`) en GitHub Actions tras el push y elegir siguiente evolución según necesidad (Opción 1: cuotas distribuidas / índices compuestos Firestore; Opción 2: OpenTelemetry / histogramas; Opción 3: IaC / pipeline Cloud Run).
+Estado git: rama `main` actualizada (`v1.0.37`, commits `be5fb71` y `aff9662` + cierre documental, `159` tests top-level en verde: `nutricontrol` `87.1%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`; `go vet`, `go build`, `go mod verify`, `TestCloudBuildConfigValida`, validación YAML `ci.yml` y auditoría read-only `PASS`; CI `v1.0.36` run `49512782936` `test` + `docker-smoke` PASS y fix `be5fb71` listo para validar `firestore-emulator-smoke`).
+Pendientes: confirmar corrida CI `v1.0.37` (`firestore-emulator-smoke`) tras el push y elegir siguiente evolución según necesidad (Opción 1: histogramas de latencia `/metrics` u OpenTelemetry; Opción 2: cuotas distribuidas / índices compuestos Firestore; Opción 3: validación real de `cloudbuild.yaml` en GCP).

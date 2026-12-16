@@ -1,5 +1,26 @@
 # CHANGELOG.md
 
+## Versión 1.0.37 - 2026-12-16
+
+### Agregado y modificado (`fix(ci)`, `build`)
+- **Fix de compilación en job `firestore-emulator-smoke` ([`.github/workflows/ci.yml#L94`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/.github/workflows/ci.yml#L94), commit `be5fb71`):**
+  - Corregido `go build -o "$RUNNER_TEMP/nutricontrol-emu" ./main.go` → `go build -o "$RUNNER_TEMP/nutricontrol-emu" .`, compilando el paquete `main` completo (`main.go`, `auth_jwt.go` y `observability.go`) igual que [`Dockerfile#L11`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/Dockerfile#L11).
+  - Resuelve el fallo del run `49512782936` (donde `test` `23s` y `docker-smoke` `50s` pasaron en verde, pero `firestore-emulator-smoke` falló al compilar por `undefined: resolveAPIKey`, `undefined: newServerMetrics`, etc.).
+- **Pipeline automatizado Cloud Build → Artifact Registry + Cloud Run ([`cloudbuild.yaml`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/cloudbuild.yaml), [`.dockerignore`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/.dockerignore) y [`cloudbuild_test.go`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/cloudbuild_test.go), commit `aff9662`):**
+  - Creado `cloudbuild.yaml` con 4 pasos secuenciales (`go-vet-test` sobre `golang:1.26-alpine` → `docker-build` → `docker-push` → `cloud-run-deploy` sobre `gcr.io/google.com/cloudsdktool/google-cloud-cli:slim`), etiquetado con `${BUILD_ID}`, `TRUST_PROXY=true`, `GCP_PROJECT_ID=${PROJECT_ID}`, secretos vía Secret Manager (`--set-secrets=API_KEY=${_API_KEY_SECRET}:latest,JWT_SECRET=${_JWT_SECRET_NAME}:latest`), sondas Cloud Run (`--startup-probe` en `/ready` y `--liveness-probe` en `/health`), `12` sustituciones string entrecomilladas (`_REGION`, `_ARTIFACT_REPO`, `_SERVICE_NAME`, `_SERVICE_ACCOUNT_NAME`, `_MIN_INSTANCES`, `_MAX_INSTANCES`, `_BODY_LIMIT`, `_RATE_LIMIT_RPS`, `_RATE_LIMIT_BURST`, `_JWKS_CACHE_TTL`, `_API_KEY_SECRET`, `_JWT_SECRET_NAME`) y `options.logging: CLOUD_LOGGING_ONLY`.
+  - Añadido `cloudbuild.yaml` a `.dockerignore` para no invalidar la caché de Docker al modificar el manifiesto de despliegue.
+  - Añadido `cloudbuild_test.go` (`TestCloudBuildConfigValida`, reutilizando `go.yaml.in/yaml/v3` solo en tests sin añadir dependencias a `go.mod`): valida esquema estricto (`KnownFields(true)`), tipos string explícitos en el árbol crudo YAML de `substitutions`, regex `^_[A-Z0-9_]+$`, orden secuencial de pasos, igualdad de imagen `${BUILD_ID}`, sondas `/ready`/`/health` y ausencia de secretos en `--set-env-vars`.
+
+### Dificultades encontradas y por qué se construyó así
+- **Fallo silencioso de `./main.go` frente a `.` tras dividir `package main`:** al introducir `auth_jwt.go` (v1.0.33) y `observability.go` (v1.0.34), compilar únicamente `./main.go` excluye los otros archivos del paquete `main` (reproducido en `RED` local antes del fix). Además de corregir `ci.yml`, se actualizaron los comandos heredados `./main.go` en `AGENTS.md` y `PROJECT_INDEX.md`.
+- **Etiqueta `${BUILD_ID}` frente a `$COMMIT_SHA` en `cloudbuild.yaml`:** en ejecuciones manuales con `gcloud builds submit`, Cloud Build deja `$COMMIT_SHA` vacío si no hay trigger Git; usar `${BUILD_ID}` garantiza tags inmutables en cualquier modalidad, y ejecutar `docker-push` explícito antes de `cloud-run-deploy` asegura que la imagen ya exista en Artifact Registry al invocar `gcloud run deploy`.
+- **Coerción silenciosa de enteros en `yaml/v3` y separación de caché Docker:** `yaml.Unmarshal` hacia `map[string]string` convierte enteros sin comillas en strings automáticamente, ocultando errores que Cloud Build rechaza en `substitutions`; por eso `TestCloudBuildConfigValida` inspecciona además los tipos crudos en `rawTree`. Excluir `cloudbuild.yaml` en `.dockerignore` evita reconstruir capas Go cuando solo cambia la configuración de despliegue.
+- **Validación sin acceso a proyecto GCP activo en local:** los flags exactos de `gcloud run deploy` (`--startup-probe`, `--liveness-probe`, `--set-secrets`, `--set-env-vars`) se verificaron contra `gcloud run deploy --help` (`594.0.1`), quedando pendiente la primera ejecución real en Cloud Build contra Artifact Registry / Secret Manager y la confirmación CI de `firestore-emulator-smoke` tras el push.
+
+### Verificación
+- **Verificación local y auditoría:** auditoría independiente read-only `PASS` (`Risk: item 5`); tras la última edición de código, `go vet ./...`, `go build ./...`, `go mod verify`, `go test -v -run TestCloudBuildConfigValida .`, `go test -cover -count=1 ./...` (`159` tests top-level: `nutricontrol` `87.1%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`) y validación YAML de `.github/workflows/ci.yml` (`CI YAML PASS: jobs=3`) en verde.
+- **CI v1.0.36 (`45a6aa0`, run `49512782936`):** `Go Vet, Test (race) & Build` (`23s`) y `Docker Build & Smoke Test` (`50s`) `PASS`; `Firestore Emulator Integration & Smoke Test` falló en `go build ... ./main.go` (corregido en `be5fb71`).
+
 ## Versión 1.0.36 - 2026-12-15
 
 ### Agregado y modificado (`test(firestore)`, `ci`)
