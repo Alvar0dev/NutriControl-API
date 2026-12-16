@@ -91,7 +91,7 @@ jobs:
           go-version-file: go.mod
 
       - name: Build API binary for emulator smoke test
-        run: go build -o "$RUNNER_TEMP/nutricontrol-emu" ./main.go
+        run: go build -o "$RUNNER_TEMP/nutricontrol-emu" .
 
       - name: Run Firestore integration tests & HTTP smoke test against Firestore Emulator
         run: |
