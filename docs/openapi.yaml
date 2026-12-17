@@ -117,7 +117,7 @@ paths:
       tags: [Sistema]
       summary: Exponer métricas operativas en formato Prometheus
       operationId: getMetrics
-      description: Devuelve contadores atómicos lock-free en formato de exposición Prometheus (`text/plain; version=0.0.4; charset=utf-8`) sin etiquetas de cardinalidad dinámica (`in_flight`, `http_requests_total`, `auth_failures_total`, `rate_limit_exceeded_total` y `clinical_audit_events_total`). Protegido por `API_KEY` o JWT (`viewer`, `nutricionista` o `admin`) cuando la autenticación está habilitada.
+      description: Devuelve métricas atómicas lock-free en formato de exposición Prometheus (`text/plain; version=0.0.4; charset=utf-8`) sin etiquetas de cardinalidad dinámica (`in_flight`, `http_requests_total`, `http_request_duration_seconds`, `auth_failures_total`, `rate_limit_exceeded_total` y `clinical_audit_events_total`). Protegido por `API_KEY` o JWT (`viewer`, `nutricionista` o `admin`) cuando la autenticación está habilitada.
       responses:
         "200":
           description: Métricas operativas en texto plano Prometheus
@@ -129,6 +129,12 @@ paths:
                   # HELP nutricontrol_http_requests_in_flight Peticiones HTTP activas en ejecución.
                   # TYPE nutricontrol_http_requests_in_flight gauge
                   nutricontrol_http_requests_in_flight 1
+                  # HELP nutricontrol_http_request_duration_seconds Duración de peticiones HTTP completadas en segundos.
+                  # TYPE nutricontrol_http_request_duration_seconds histogram
+                  nutricontrol_http_request_duration_seconds_bucket{le="0.005"} 1
+                  nutricontrol_http_request_duration_seconds_bucket{le="+Inf"} 1
+                  nutricontrol_http_request_duration_seconds_sum 0.002
+                  nutricontrol_http_request_duration_seconds_count 1
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":

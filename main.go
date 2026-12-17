@@ -258,6 +258,7 @@ func newRequestLoggerMiddleware(logger *slog.Logger, metrics *serverMetrics) ech
 		LogValuesFunc: func(c echo.Context, v middleware.RequestLoggerValues) error {
 			if metrics != nil {
 				metrics.recordHTTPStatus(v.Status)
+				metrics.recordHTTPDuration(v.Latency)
 			}
 			level := slog.LevelInfo
 			if v.Status >= http.StatusInternalServerError || (v.Error != nil && v.Status < http.StatusBadRequest) {

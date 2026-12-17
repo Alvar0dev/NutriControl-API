@@ -4,13 +4,34 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/labstack/echo/v4"
 )
 
 const prometheusContentType = "text/plain; version=0.0.4; charset=utf-8"
+
+type durationBucket struct {
+	le    time.Duration
+	label string
+}
+
+var httpDurationBuckets = [...]durationBucket{
+	{le: 5 * time.Millisecond, label: "0.005"},
+	{le: 10 * time.Millisecond, label: "0.01"},
+	{le: 25 * time.Millisecond, label: "0.025"},
+	{le: 50 * time.Millisecond, label: "0.05"},
+	{le: 100 * time.Millisecond, label: "0.1"},
+	{le: 250 * time.Millisecond, label: "0.25"},
+	{le: 500 * time.Millisecond, label: "0.5"},
+	{le: 1 * time.Second, label: "1"},
+	{le: 2500 * time.Millisecond, label: "2.5"},
+	{le: 5 * time.Second, label: "5"},
+	{le: 10 * time.Second, label: "10"},
+}
 
 // serverMetrics mantiene contadores atómicos lock-free de cardinalidad fija (sin explosión por rutas dinámicas).
 type serverMetrics struct {
@@ -26,6 +47,8 @@ type serverMetrics struct {
 	auditPUT          atomic.Int64
 	auditPATCH        atomic.Int64
 	auditDELETE       atomic.Int64
+	durationBuckets   [len(httpDurationBuckets) + 1]atomic.Int64
+	durationSumNs     atomic.Int64
 }
 
 func newServerMetrics() *serverMetrics {
@@ -51,6 +74,20 @@ func (m *serverMetrics) recordHTTPStatus(status int) {
 	case status >= http.StatusInternalServerError:
 		m.status5xx.Add(1)
 	}
+}
+
+func (m *serverMetrics) recordHTTPDuration(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	m.durationSumNs.Add(int64(d))
+	for i, bucket := range httpDurationBuckets {
+		if d <= bucket.le {
+			m.durationBuckets[i].Add(1)
+			return
+		}
+	}
+	m.durationBuckets[len(httpDurationBuckets)].Add(1)
 }
 
 func (m *serverMetrics) incAuthFailure(outcome string) {
@@ -108,6 +145,19 @@ func (m *serverMetrics) renderPrometheus() string {
 	fmt.Fprintf(&b, "nutricontrol_clinical_audit_events_total{method=\"PUT\"} %d\n", m.auditPUT.Load())
 	fmt.Fprintf(&b, "nutricontrol_clinical_audit_events_total{method=\"PATCH\"} %d\n", m.auditPATCH.Load())
 	fmt.Fprintf(&b, "nutricontrol_clinical_audit_events_total{method=\"DELETE\"} %d\n", m.auditDELETE.Load())
+
+	b.WriteString("# HELP nutricontrol_http_request_duration_seconds Duración de peticiones HTTP completadas en segundos.\n")
+	b.WriteString("# TYPE nutricontrol_http_request_duration_seconds histogram\n")
+	var cumulative int64
+	for i, bucket := range httpDurationBuckets {
+		cumulative += m.durationBuckets[i].Load()
+		fmt.Fprintf(&b, "nutricontrol_http_request_duration_seconds_bucket{le=\"%s\"} %d\n", bucket.label, cumulative)
+	}
+	cumulative += m.durationBuckets[len(httpDurationBuckets)].Load()
+	fmt.Fprintf(&b, "nutricontrol_http_request_duration_seconds_bucket{le=\"+Inf\"} %d\n", cumulative)
+	sumSeconds := float64(m.durationSumNs.Load()) / float64(time.Second)
+	fmt.Fprintf(&b, "nutricontrol_http_request_duration_seconds_sum %s\n", strconv.FormatFloat(sumSeconds, 'f', -1, 64))
+	fmt.Fprintf(&b, "nutricontrol_http_request_duration_seconds_count %d\n", cumulative)
 
 	return b.String()
 }

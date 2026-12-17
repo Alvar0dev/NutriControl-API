@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -64,6 +66,93 @@ func TestServerMetricsUnidadYConcurrencia(t *testing.T) {
 	assert.Contains(t, out, `nutricontrol_clinical_audit_events_total{method="PUT"} 20`)
 	assert.Contains(t, out, `nutricontrol_clinical_audit_events_total{method="PATCH"} 20`)
 	assert.Contains(t, out, `nutricontrol_clinical_audit_events_total{method="DELETE"} 20`)
+}
+
+func TestServerMetricsHistogramaLatencia(t *testing.T) {
+	t.Run("acumulacion exacta por bucket y limites", func(t *testing.T) {
+		m := newServerMetrics()
+		m.recordHTTPDuration(-2 * time.Millisecond)  // acotado a 0 -> <= 0.005
+		m.recordHTTPDuration(5 * time.Millisecond)   // límite exacto 0.005
+		m.recordHTTPDuration(10 * time.Millisecond)  // límite exacto 0.01
+		m.recordHTTPDuration(150 * time.Millisecond) // <= 0.25
+		m.recordHTTPDuration(12 * time.Second)       // > 10 -> solo +Inf
+
+		out := m.renderPrometheus()
+		assert.Contains(t, out, "# HELP nutricontrol_http_request_duration_seconds ")
+		assert.Contains(t, out, "# TYPE nutricontrol_http_request_duration_seconds histogram\n")
+		assert.Contains(t, out, `nutricontrol_http_request_duration_seconds_bucket{le="0.005"} 2`+"\n")
+		assert.Contains(t, out, `nutricontrol_http_request_duration_seconds_bucket{le="0.01"} 3`+"\n")
+		assert.Contains(t, out, `nutricontrol_http_request_duration_seconds_bucket{le="0.025"} 3`+"\n")
+		assert.Contains(t, out, `nutricontrol_http_request_duration_seconds_bucket{le="0.1"} 3`+"\n")
+		assert.Contains(t, out, `nutricontrol_http_request_duration_seconds_bucket{le="0.25"} 4`+"\n")
+		assert.Contains(t, out, `nutricontrol_http_request_duration_seconds_bucket{le="10"} 4`+"\n")
+		assert.Contains(t, out, `nutricontrol_http_request_duration_seconds_bucket{le="+Inf"} 5`+"\n")
+		assert.Contains(t, out, "nutricontrol_http_request_duration_seconds_sum 12.165\n")
+		assert.Contains(t, out, "nutricontrol_http_request_duration_seconds_count 5\n")
+	})
+
+	t.Run("cero y submilisegundo sin notacion cientifica", func(t *testing.T) {
+		m := newServerMetrics()
+		assert.Contains(t, m.renderPrometheus(), "nutricontrol_http_request_duration_seconds_sum 0\n")
+		assert.Contains(t, m.renderPrometheus(), "nutricontrol_http_request_duration_seconds_count 0\n")
+
+		m.recordHTTPDuration(50 * time.Microsecond)
+		out := m.renderPrometheus()
+		assert.Contains(t, out, "nutricontrol_http_request_duration_seconds_sum 0.00005\n")
+		assert.Contains(t, out, `nutricontrol_http_request_duration_seconds_bucket{le="0.005"} 1`+"\n")
+		assert.Contains(t, out, "nutricontrol_http_request_duration_seconds_count 1\n")
+	})
+
+	t.Run("monotonia bajo escrituras y lecturas concurrentes", func(t *testing.T) {
+		m := newServerMetrics()
+		muestras := []time.Duration{
+			1 * time.Millisecond,
+			20 * time.Millisecond,
+			80 * time.Millisecond,
+			300 * time.Millisecond,
+			2 * time.Second,
+			11 * time.Second,
+		}
+
+		bucketRe := regexp.MustCompile(`nutricontrol_http_request_duration_seconds_bucket\{le="([^"]+)"\} (\d+)`)
+		countRe := regexp.MustCompile(`nutricontrol_http_request_duration_seconds_count (\d+)`)
+
+		validarMonotonia := func(out string) {
+			matches := bucketRe.FindAllStringSubmatch(out, -1)
+			require.Len(t, matches, 12)
+			var prev int64
+			for _, match := range matches {
+				val, err := strconv.ParseInt(match[2], 10, 64)
+				require.NoError(t, err)
+				assert.GreaterOrEqual(t, val, prev)
+				prev = val
+			}
+			assert.Equal(t, "+Inf", matches[len(matches)-1][1])
+			countMatch := countRe.FindStringSubmatch(out)
+			require.Len(t, countMatch, 2)
+			countVal, err := strconv.ParseInt(countMatch[1], 10, 64)
+			require.NoError(t, err)
+			assert.Equal(t, prev, countVal)
+		}
+
+		var wg sync.WaitGroup
+		for range 20 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for _, d := range muestras {
+					m.recordHTTPDuration(d)
+				}
+				validarMonotonia(m.renderPrometheus())
+			}()
+		}
+		wg.Wait()
+
+		finalOut := m.renderPrometheus()
+		validarMonotonia(finalOut)
+		assert.Contains(t, finalOut, `nutricontrol_http_request_duration_seconds_bucket{le="+Inf"} 120`+"\n")
+		assert.Contains(t, finalOut, "nutricontrol_http_request_duration_seconds_count 120\n")
+	})
 }
 
 func TestClinicalAuditMiddlewareYMetricasHTTP(t *testing.T) {
@@ -237,6 +326,10 @@ func TestClinicalAuditMiddlewareYMetricasHTTP(t *testing.T) {
 	assert.Contains(t, metricsBody, `nutricontrol_clinical_audit_events_total{method="PUT"} 1`)
 	assert.Contains(t, metricsBody, `nutricontrol_clinical_audit_events_total{method="PATCH"} 1`)
 	assert.Contains(t, metricsBody, `nutricontrol_clinical_audit_events_total{method="DELETE"} 1`)
+	assert.Contains(t, metricsBody, "# TYPE nutricontrol_http_request_duration_seconds histogram\n")
+	assert.Contains(t, metricsBody, `nutricontrol_http_request_duration_seconds_bucket{le="+Inf"} 10`+"\n")
+	assert.Contains(t, metricsBody, "nutricontrol_http_request_duration_seconds_count 10\n")
+	assert.Contains(t, metricsBody, "nutricontrol_http_request_duration_seconds_sum ")
 }
 
 func TestRateLimitMetricsYSinAuthAuditAnonimo(t *testing.T) {
@@ -268,7 +361,10 @@ func TestRateLimitMetricsYSinAuthAuditAnonimo(t *testing.T) {
 	recMetrics := httptest.NewRecorder()
 	e.ServeHTTP(recMetrics, reqMetrics)
 	require.Equal(t, http.StatusOK, recMetrics.Code)
-	assert.Contains(t, recMetrics.Body.String(), "nutricontrol_rate_limit_exceeded_total 1\n")
+	metricsBody := recMetrics.Body.String()
+	assert.Contains(t, metricsBody, "nutricontrol_rate_limit_exceeded_total 1\n")
+	assert.Contains(t, metricsBody, `nutricontrol_http_request_duration_seconds_bucket{le="+Inf"} 2`+"\n")
+	assert.Contains(t, metricsBody, "nutricontrol_http_request_duration_seconds_count 2\n")
 
 	rawLogs := logBuf.String()
 	assert.Contains(t, rawLogs, `"msg":"clinical_audit"`)
