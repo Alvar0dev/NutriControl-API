@@ -1,5 +1,24 @@
 # CHANGELOG.md
 
+## Versión 1.0.38 - 2026-12-17
+
+### Agregado y modificado (`feat(obs)`)
+- **Histograma de latencia HTTP Prometheus lock-free en `GET /metrics` ([`observability.go`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/observability.go), [`main.go`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/main.go), [`observability_test.go`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/observability_test.go) y [`docs/openapi.yaml`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/docs/openapi.yaml), commit `067cc50`):**
+  - Añadido en `serverMetrics` el histograma `nutricontrol_http_request_duration_seconds` (`_bucket`, `_sum`, `_count`) sin nuevas dependencias en `go.mod` y manteniendo cardinalidad fija (cero mapas por ruta).
+  - Define `httpDurationBuckets` con 11 límites estándar (`0.005`, `0.01`, `0.025`, `0.05`, `0.1`, `0.25`, `0.5`, `1`, `2.5`, `5`, `10` s) + overflow `> 10s` (`durationBuckets [12]atomic.Int64`) y `durationSumNs atomic.Int64`.
+  - `recordHTTPDuration(d)` acota duraciones negativas (`< 0` → `0`), suma nanosegundos e incrementa **un único bucket exclusivo**; `renderPrometheus()` acumula `cumulative` de menor a mayor, garantizando `b[i] <= b[i+1]` y `bucket{le="+Inf"} == _count` bajo escrituras concurrentes, y formatea `_sum` con `strconv.FormatFloat(..., 'f', -1, 64)` sin notación científica.
+  - Cableado en [`main.go#L258-L263`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/main.go#L258-L263) llamando `metrics.recordHTTPDuration(v.Latency)` dentro de `newRequestLoggerMiddleware` (`HandleError: true`), capturando también `401`, `403`, `413`, `429` y `500` sin doble conteo ni PII.
+  - Actualizados `description` y `example` de `GET /metrics` en [`docs/openapi.yaml`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/docs/openapi.yaml) y añadido `TestServerMetricsHistogramaLatencia` (límites exactos, `< 0`, `0`, `50us` y `20` goroutines concurrentes) más aserciones de histograma en `TestClinicalAuditMiddlewareYMetricasHTTP` y `TestRateLimitMetricsYSinAuthAuditAnonimo`.
+
+### Dificultades encontradas y por qué se construyó así
+- **Consistencia acumulada lock-free bajo lecturas concurrentes:** si `recordHTTPDuration` incrementara todos los buckets `j >= i` en cada petición, un scrape concurrente podría leer un bucket superior antes de completar la cascada; usar **conteo exclusivo** (1 único `atomic.Add(1)` por petición) y sumar `cumulative` en `renderPrometheus()` garantiza matemáticamente `b[i] <= b[i+1]` y `bucket{le="+Inf"} == _count` sin mutexes.
+- **Formato decimal fijo de `_sum` en Prometheus `0.0.4` sin CAS flotante:** almacenar nanosegundos enteros en `durationSumNs atomic.Int64` (soporte ~292 años acumulados en `int64`) evita bucles `CompareAndSwap` sobre `float64`, y usar `strconv.FormatFloat(sumSeconds, 'f', -1, 64)` evita notación científica en latencias sub-milisegundo (p. ej. `50µs` → `0.00005`, nunca `5e-05`).
+- **Nota de diseño y captura única en `newRequestLoggerMiddleware`:** conectar `metrics.recordHTTPDuration(v.Latency)` junto a `recordHTTPStatus(v.Status)` cubre también rechazos tempranos (`401`/`403`/`413`/`429`) y panics (`500`) sin otro middleware de timing. En diseño lock-free, `durationSumNs.Add` precede a `durationBuckets[...].Add(1)`, por lo que un scrape en vuelo podría ver `_sum` ligeramente adelantado respecto a `_count` durante ese nanosegundo de transición.
+
+### Verificación
+- **Verificación local y auditoría:** auditoría independiente read-only `PASS` (`Risk: item 4`); tras la última edición (`observability_test.go`), `go vet ./...`, `go build ./...`, `go mod verify` (`all modules verified`) y `go test -cover -count=1 ./...` (`160` tests top-level: `nutricontrol` `87.5%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`) en verde (`-race` queda para CI Linux).
+- **CI v1.0.37 (`ff984ed`, run `49771609737`) confirmado en verde (`1m28s`):** `Go Vet, Test (race) & Build` (`31s`), `Firestore Emulator Integration & Smoke Test` (`52s`) y `Docker Build & Smoke Test` (`43s`) en `success`.
+
 ## Versión 1.0.37 - 2026-12-16
 
 ### Agregado y modificado (`fix(ci)`, `build`)

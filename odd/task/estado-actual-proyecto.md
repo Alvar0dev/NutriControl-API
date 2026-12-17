@@ -79,6 +79,7 @@ S3: "Crea el archivo `odd/task/<feature>.md` para documentar la funcionalidad o 
 | T58 | S1 | inline | done | `e7d3325` ci: agregar job firestore-emulator-smoke en GitHub Actions |
 | T59 | S1 | inline | done | `be5fb71` fix(ci): compilar paquete completo en firestore-emulator-smoke |
 | T60 | S1 | inline | done | `aff9662` build: agregar pipeline Cloud Build para Artifact Registry y Cloud Run |
+| T61 | S1 | inline | done | `067cc50` feat(obs): agregar histograma de latencia HTTP lock-free en /metrics |
 
 ## Log
 
@@ -395,6 +396,23 @@ L72: [asistente] Verificado en el control CI inicial el fallo del run `495127829
 - `cloudbuild.yaml`, `.dockerignore` y `cloudbuild_test.go` (`aff9662`): creado pipeline Cloud Build (`go-vet-test` → `docker-build` → `docker-push` → `cloud-run-deploy` hacia Artifact Registry + Cloud Run con `${BUILD_ID}`, `TRUST_PROXY=true`, `GCP_PROJECT_ID=${PROJECT_ID}`, Secret Manager `--set-secrets`, sondas `/ready` y `/health`, `12` sustituciones string y `CLOUD_LOGGING_ONLY`), excluido `cloudbuild.yaml` en `.dockerignore`, y agregado `TestCloudBuildConfigValida` (validando tipos string crudos en `rawTree`, `KnownFields(true)`, orden secuencial de steps y ausencia de secretos en env vars sin tocar `go.mod`).
 - Auditoría independiente read-only `PASS` (`Risk: item 5`), `go vet ./...`, `go build ./...`, `go mod verify`, `go test -v -run TestCloudBuildConfigValida .`, `go test -cover -count=1 ./...` (`159` tests top-level: `nutricontrol` `87.1%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`) y validación YAML (`CI YAML PASS: jobs=3`) verdes. Consolidado cierre documental `v1.0.37` en `docs/CHANGELOG.md`, `PROJECT_INDEX.md`, `AGENTS.md`, `docs/arquitectura-y-defensa.md`, `docs/dossier-tecnico.md`, `plan.md`, `odd/task/estado-actual-proyecto.md` y `todo`.
 - Planteado estado actual y TODOs para mañana: Control rápido: confirmar corrida CI `v1.0.37` (`test`, `docker-smoke` y `firestore-emulator-smoke` en verde tras `be5fb71`) en GitHub Actions; Opción 1: histogramas de latencia HTTP en `/metrics` (buckets Prometheus lock-free con `atomic.Int64`, cero deps) o tracing distribuido OpenTelemetry; Opción 2: cuotas distribuidas (`Redis`/`Cloud Armor`) o índices compuestos Firestore (`firestore.indexes.json`); Opción 3: primera corrida real de `cloudbuild.yaml` en GCP con Artifact Registry + Secret Manager + Cloud Run.
+
+### L73 - 2026-12-17 (Cierre CI v1.0.37 y Opción 1A v1.0.38: histograma de latencia HTTP en /metrics)
+- Verificada corrida CI `v1.0.37` (`ff984ed`, `gh run view 49771609737`): **PASS** en `1m28s` con los 3 jobs en verde (`Go Vet, Test (race) & Build` `31s`, `Firestore Emulator Integration & Smoke Test` `52s`, `Docker Build & Smoke Test` `43s`). Verificado también `gcloud config get-value project` (`(unset)`, sin proyecto GCP activo en este entorno).
+- Implementada Opción 1A (`067cc50` `feat(obs): agregar histograma de latencia HTTP lock-free en /metrics`):
+  - En `observability.go`: agregados `httpDurationBuckets` (`11` cotas estándar Prometheus `0.005..10s`), `durationBuckets [12]atomic.Int64` y `durationSumNs atomic.Int64` dentro de `serverMetrics`, más `recordHTTPDuration` y serialización `nutricontrol_http_request_duration_seconds_{bucket,sum,count}` en `renderPrometheus()` (con `strconv.FormatFloat(..., 'f', -1, 64)`).
+  - En `main.go`: invocación única `metrics.recordHTTPDuration(v.Latency)` dentro de `newRequestLoggerMiddleware` (`HandleError: true`, `LogLatency: true`).
+  - En `observability_test.go` y `docs/openapi.yaml`: agregado `TestServerMetricsHistogramaLatencia` (incluyendo verificación HTTP real con `TestClinicalAuditMiddlewareYMetricasHTTP`) y actualizado el contrato OpenAPI de `GET /metrics`.
+- Dificultades y decisiones de diseño:
+  1. Monotonicidad lock-free: actualizar todos los buckets acumulados en el write path con múltiples `atomic.Int64.Add` permitiría observar `b[i] > b[i+1]` o `+Inf < _count` durante un scrape concurrente. Se eligió escribir **un único bucket exclusivo** (`durationBuckets[i]`) y acumular recién en `renderPrometheus()`, garantizando monotonicidad y `_bucket{le="+Inf"} == _count` sin mutexes ni asignación de mapas (solo con posible desfase transitorio mínimo entre `durationSumNs.Add` previo y `durationBuckets[...].Add(1)` durante un scrape en vuelo).
+  2. Notación decimal y latencias negativas: `fmt.Sprintf("%g", ...)` emitiría notación científica para latencias sub-milisegundo (`5e-05`), por lo que se formateó `_sum` con `strconv.FormatFloat(..., 'f', -1, 64)` y se normalizó `d < 0` a `0`.
+  3. Reutilización del middleware de latencia: evitar duplicar medición o perder respuestas `401`/`403`/`413`/`429`/`500` registrando `v.Latency` directamente en `newRequestLoggerMiddleware`.
+  4. `-race` local en Windows: sin `gcc`/CGO en el host Windows no corre `go test -race` localmente; el detector de races queda validado en CI Linux (`ubuntu-latest`) y complementado con tests concurrentes locales (`16` goroutines × `50` muestras).
+- Verificación post-código (`067cc50`) + auditoría independiente (`Risk: item 4`): auditoría read-only **PASS**; `go vet ./...`, `go build ./...`, `go mod verify` (`all modules verified`) y `go test -cover -count=1 ./...` en verde (`160` tests top-level: raíz `87.5%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`; `go.mod`/`go.sum` sin cambios).
+
+### L74 - 2026-12-17 (Documentación de cierre v1.0.38, estado y TODOs)
+- Actualizada toda la documentación viva tras `067cc50` (`AGENTS.md`, `PROJECT_INDEX.md`, `docs/CHANGELOG.md`, `docs/arquitectura-y-defensa.md`, `docs/dossier-tecnico.md`, `odd/task/estado-actual-proyecto.md`, `plan.md` y `todo`).
+- Planteado estado actual y TODOs para mañana: Control rápido: confirmar corrida CI `v1.0.38` (`test` con `-race`, `docker-smoke` y `firestore-emulator-smoke`) en GitHub Actions; Opción 1: tracing distribuido OpenTelemetry (si evoluciona a múltiples servicios); Opción 2: cuotas distribuidas (`Redis`/`Cloud Armor`) o índices compuestos Firestore (`firestore.indexes.json`); Opción 3: primera corrida real de `cloudbuild.yaml` en GCP con Artifact Registry + Secret Manager + Cloud Run.
 
 
 

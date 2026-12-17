@@ -2,7 +2,7 @@
 
 Backend REST stateless escrito en **Go 1.26.1** con **Echo v4.16.0** para la gestión clínica de pacientes, cálculo antropométrico (IMC OMS), historial de controles evolutivos y exportación tabular (CSV RFC 4180). Implementa una **Arquitectura Hexagonal (Puertos y Adaptadores) minimalista** con persistencia intercambiable entre **Google Cloud Firestore** y un **repositorio concurrente en memoria**, empaquetado en imagen **Docker multi-stage (`distroless:nonroot`)** listo para ejecutarse en **Google Cloud Run**.
 
-> **Alcance verificado del repositorio (estado v1.0.37, 159 tests top-level):** este repositorio contiene el servicio backend REST API, su suite de contratos/pruebas, el workflow CI (`.github/workflows/ci.yml`) y el pipeline de entrega Cloud Build → Artifact Registry / Cloud Run (`cloudbuild.yaml`). No incluye código frontend (`HTML5`/`CSS3`/`JavaScript`) ni módulos Terraform; la capa cliente desacoplada se documenta sobre los puntos de integración reales expuestos por el código (`CORS`, OpenAPI `3.0.3`, `PORT`, `TRUST_PROXY`, sondas HTTP, `Dockerfile` y `cloudbuild.yaml`).
+> **Alcance verificado del repositorio (estado v1.0.38, 160 tests top-level):** este repositorio contiene el servicio backend REST API, su suite de contratos/pruebas, el workflow CI (`.github/workflows/ci.yml`) y el pipeline de entrega Cloud Build → Artifact Registry / Cloud Run (`cloudbuild.yaml`). No incluye código frontend (`HTML5`/`CSS3`/`JavaScript`) ni módulos Terraform; la capa cliente desacoplada se documenta sobre los puntos de integración reales expuestos por el código (`CORS`, OpenAPI `3.0.3`, `PORT`, `TRUST_PROXY`, sondas HTTP, `Dockerfile` y `cloudbuild.yaml`).
 
 ---
 
@@ -99,7 +99,7 @@ NutriControl-API/
 * **Manejo de errores, `context.Context` y concurrencia:**
   * Los errores de negocio y seguridad responden `{"error": "..."}` (`400`, `401`, `403`, `404`, `429`, `500`), reservando el mensaje estándar de Echo para `413` y el payload diagnóstico seguro para `503` en `/ready`.
   * Todos los handlers propagan `c.Request().Context()` hacia el repositorio; `ReadyCheck` acota su sonda a `readyCheckTimeout = 2 * time.Second` mediante `context.WithTimeout`.
-  * `jwksKeyStore` coordina `refreshMu` (single-flight) y `sync.RWMutex` con cooldown de `30s` ante `kid` desconocidos; `MockPacienteRepository` protege sus `13` métodos con `sync.RWMutex` y clonación defensiva (`clonarPaciente`); `serverMetrics` utiliza `12` contadores `atomic.Int64` lock-free sin mapas dinámicos; y `serve` ejecuta apagado ordenado en `10s` ante `SIGINT`/`SIGTERM`.
+  * `jwksKeyStore` coordina `refreshMu` (single-flight) y `sync.RWMutex` con cooldown de `30s` ante `kid` desconocidos; `MockPacienteRepository` protege sus `13` métodos con `sync.RWMutex` y clonación defensiva (`clonarPaciente`); `serverMetrics` utiliza `12` contadores `atomic.Int64` lock-free más el histograma de latencia HTTP (`durationBuckets` de 12 buckets exclusivos acumulados al serializar y `durationSumNs`) sin mutexes ni mapas dinámicos; y `serve` ejecuta apagado ordenado en `10s` ante `SIGINT`/`SIGTERM`.
 
 ### Persistencia NoSQL con Google Cloud Firestore
 
@@ -151,7 +151,7 @@ El contrato OpenAPI `3.0.3` completo vive en `docs/openapi.yaml` (`23` paths y `
 | `GET` | `/` | Estado básico en texto plano (`API NutriControl Operativa`) | Pública (sujeta a RateLimit) | `200`, `429` |
 | `GET` | `/health` | Liveness probe (`status`, `storage`) | Pública (exenta de Auth y RateLimit) | `200` |
 | `GET` | `/ready` | Readiness probe real con timeout `2s` (`Ping`) | Pública (exenta de Auth y RateLimit) | `200`, `503` |
-| `GET` | `/metrics` | Métricas operativas Prometheus `0.0.4` (`12` atómicos fijos) | Protegida (`API_KEY` o JWT `viewer`/`nutricionista`/`admin`) | `200`, `401`, `403`, `429` |
+| `GET` | `/metrics` | Métricas operativas Prometheus `0.0.4` (`12` contadores + histograma `nutricontrol_http_request_duration_seconds` con atómicos fijos) | Protegida (`API_KEY` o JWT `viewer`/`nutricionista`/`admin`) | `200`, `401`, `403`, `429` |
 | `GET` | `/pacientes` | Lista pacientes activos (`?nombre=&sort=&order=&limit=&offset=`) | Protegida (`GET`) | `200`, `401`, `403`, `429`, `500` |
 | `POST` | `/pacientes` | Crea paciente activo normalizando nombre | Protegida (`nutricionista`, `admin`, `API_KEY`) | `201`, `400`, `401`, `403`, `413`, `429`, `500` |
 | `POST` | `/pacientes/batch` | Alta masiva atómica a nivel de validación | Protegida (`nutricionista`, `admin`, `API_KEY`) | `201`, `400`, `401`, `403`, `413`, `429`, `500` |
@@ -332,11 +332,11 @@ gcloud run deploy nutricontrol-api \
 | **Cloud Firestore con subcolección `controles` vs SQL relacional** | Cero gestión de instancias SQL ni migraciones en Cloud Run, aislamiento de historial clínico por paciente y pruebas in-process con `fakeFirestoreServer`. | Firestore limita filtros de subcadena (`contains` case-insensitive) y desigualdades múltiples; `SearchPacientes` y `ReportePacientes` filtran sobre `GetAll` en memoria. |
 | **Paginación por cursores `GET /pacientes/page` separada de `GET /pacientes`** | Mantiene compatibilidad hacia atrás con clientes de `GET /pacientes` mientras entrega paginación escalable por `__name__` (`OrderBy(DocumentID)` + `StartAfter`) sin índices compuestos. | Al superar miles de documentos activos, las pantallas de listado deben consumir `/pacientes/page` en lugar de `GET /pacientes` o `SearchPacientes`. |
 | **Contrato estático OpenAPI `3.0.3` + `openapi_test.go` vs `swaggo`** | Mantiene `go.mod` y el binario final limpios (`go.yaml.in/yaml/v3` solo se compila en `*_test.go`) y valida en cada `go test` las `31/31` operaciones reales contra `components/schemas`. | Requiere mantener actualizado `docs/openapi.yaml` ante cambios de contrato, aunque `openapi_test.go` impide cualquier deriva en CI. |
-| **Contadores atómicos lock-free (`atomic.Int64`) en `/metrics` y cliente SPA desacoplado** | Provee métricas Prometheus `0.0.4` sin dependencias externas ni explosión de cardinalidad por ruta dinámica, y desacopla por completo la UI de la API. | Las métricas tienen cardinalidad fija (sin histogramas por endpoint ni tracing), y los rate limits en memoria son locales a cada réplica de Cloud Run. |
+| **Métricas atómicas lock-free (`atomic.Int64`) en `/metrics` y cliente SPA desacoplado** | Provee métricas Prometheus `0.0.4` (contadores + histograma global de latencia HTTP `nutricontrol_http_request_duration_seconds`) sin dependencias externas ni explosión de cardinalidad por ruta dinámica, y desacopla por completo la UI de la API. | Las métricas tienen cardinalidad fija (histograma global sin desglose por endpoint ni tracing), y los rate limits en memoria son locales a cada réplica de Cloud Run. |
 
 ### Hoja de ruta técnica para escalar
 
 1. **Integración en CI contra Firestore Emulator:** implementada en [`.github/workflows/ci.yml`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/.github/workflows/ci.yml) (job `firestore-emulator-smoke` usando `FIRESTORE_EMULATOR_HOST` junto a `fakeFirestoreServer` gRPC y `docker-smoke`).
 2. **Cuotas distribuidas en escenarios multi-réplica:** externalizar `middleware.RateLimiterStore` detrás de un adaptador opcional (`REDIS_URL` con política explícita fail-open/fail-closed) o delegar el rate limiting perimetral a Google Cloud Armor delante de Cloud Run.
 3. **Escalado de búsqueda clínica e índices compuestos:** definir `firestore.indexes.json` y mover filtros numéricos por rango (`edad`, `peso`) hacia consultas indexadas de Firestore si el padrón clínico crece por encima del filtrado cómodo en memoria.
-4. **Observabilidad distribuida bajo demanda:** incorporar histogramas de latencia y trazas OpenTelemetry únicamente cuando el sistema evolucione hacia múltiples servicios o gateways intermedios.
+4. **Observabilidad distribuida bajo demanda:** el histograma global de latencia HTTP ya está incorporado de forma lock-free en `/metrics` (`v1.0.38`); incorporar trazas OpenTelemetry únicamente cuando el sistema evolucione hacia múltiples servicios o gateways intermedios.
