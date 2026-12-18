@@ -80,6 +80,7 @@ S3: "Crea el archivo `odd/task/<feature>.md` para documentar la funcionalidad o 
 | T59 | S1 | inline | done | `be5fb71` fix(ci): compilar paquete completo en firestore-emulator-smoke |
 | T60 | S1 | inline | done | `aff9662` build: agregar pipeline Cloud Build para Artifact Registry y Cloud Run |
 | T61 | S1 | inline | done | `067cc50` feat(obs): agregar histograma de latencia HTTP lock-free en /metrics |
+| T62 | S1 | inline | done | Validación real de `cloudbuild.yaml` en GCP (`nutricontrol-api-dev`, `us-central1`, build `ae217800-58b1-43f6-9617-9a62f0aa034c` `SUCCESS` + smoke HTTP) y CI `v1.0.38` (`50023698791` PASS) |
 
 ## Log
 
@@ -413,6 +414,23 @@ L72: [asistente] Verificado en el control CI inicial el fallo del run `495127829
 ### L74 - 2026-12-17 (Documentación de cierre v1.0.38, estado y TODOs)
 - Actualizada toda la documentación viva tras `067cc50` (`AGENTS.md`, `PROJECT_INDEX.md`, `docs/CHANGELOG.md`, `docs/arquitectura-y-defensa.md`, `docs/dossier-tecnico.md`, `odd/task/estado-actual-proyecto.md`, `plan.md` y `todo`).
 - Planteado estado actual y TODOs para mañana: Control rápido: confirmar corrida CI `v1.0.38` (`test` con `-race`, `docker-smoke` y `firestore-emulator-smoke`) en GitHub Actions; Opción 1: tracing distribuido OpenTelemetry (si evoluciona a múltiples servicios); Opción 2: cuotas distribuidas (`Redis`/`Cloud Armor`) o índices compuestos Firestore (`firestore.indexes.json`); Opción 3: primera corrida real de `cloudbuild.yaml` en GCP con Artifact Registry + Secret Manager + Cloud Run.
+
+### L75 - 2026-12-18 (Confirmación CI v1.0.38 + Aprovisionamiento GCP Always Free 0 € y primera corrida real de cloudbuild.yaml)
+- Verificada corrida CI `v1.0.38` (`8758b66`, `gh run view 50023698791`): **PASS** en los 3 jobs (`Go Vet, Test (race) & Build` `1m4s`, `Docker Build & Smoke Test` `51s`, `Firestore Emulator Integration & Smoke Test` `1m22s`).
+- Ejecutado TODO 3 (validación real de `cloudbuild.yaml` en GCP dentro del nivel Always Free `0,00 €`):
+  - Creado proyecto dedicado `nutricontrol-api-dev` (`929951633566`) con facturación habilitada y presupuesto alerta de `1.00 EUR` (`50%`/`90%`/`100%`, ID `ea30d06e-d32b-4db1-8fc0-d2a733aa034a`).
+  - Habilitadas APIs (`cloudbuild`, `run`, `artifactregistry`, `secretmanager`, `firestore`, `iam`, `billingbudgets`), creada base Firestore Native `(default)` en `us-central1` (`freeTier: true`), repositorio Docker `nutricontrol` en `us-central1` con política de limpieza (`KEEP 2`, `DELETE > 86400s`), secretos `nutricontrol-api-key` y `nutricontrol-jwt-secret` (`user_managed` en `us-central1`), `nutricontrol-runner` SA (`roles/datastore.user`, `roles/secretmanager.secretAccessor`) y roles de Cloud Build SA (`run.admin`, `iam.serviceAccountUser`, `artifactregistry.writer`).
+  - Ejecutado `gcloud builds submit --config=cloudbuild.yaml --project=nutricontrol-api-dev --substitutions="_REGION=us-central1,_MAX_INSTANCES=2"`: build `ae217800-58b1-43f6-9617-9a62f0aa034c` **`SUCCESS`** en `5m01s` (`go-vet-test`, `docker-build`, `docker-push`, `cloud-run-deploy`).
+  - Validación HTTP real en Cloud Run (`https://nutricontrol-api-929951633566.us-central1.run.app`): `GET /health` `200 {"status":"ok","storage":"firestore"}`, `GET /ready` `200 {"status":"ready","storage":"firestore"}`, `GET /metrics` sin auth `401`, `GET /pacientes` con `X-API-Key` `200 []` y `GET /metrics` autenticado `200` con `nutricontrol_http_request_duration_seconds_bucket`. Limpiados los objetos en `gs://nutricontrol-api-dev_cloudbuild/source/*`.
+- Dificultades encontradas y soluciones aplicadas:
+  1. `us-central1` vs `europe-west1`: `us-central1` cubre también `1 GB/mes` de egress Cloud Run y tráfico interno gratuito hacia Firestore en la misma región; los tarballs temporales de `gcloud builds submit` en `gs://<PROJECT>_cloudbuild` se eliminaron manualmente para mantener almacenamiento en 0 bytes.
+  2. PowerShell `--substitutions`: en PowerShell 5.1, pasar `--substitutions=_REGION=...,_MAX_INSTANCES=...` sin comillas divide en la coma; debe entrecomillarse `"_REGION=...,_MAX_INSTANCES=..."`.
+  3. Secret Manager sin `\r\n` desde PowerShell: escribir valores aleatorios en UTF-8 sin BOM ni salto de línea vía archivo temporal efímero borrado en `finally` evita romper la igualdad de `API_KEY`/`JWT_SECRET`.
+  4. Warning IAM inicial de `--allow-unauthenticated` en Cloud Run: en el primer deploy del servicio, `cloud-run-deploy` emitió `Setting IAM policy failed` dejando `allUsers` sin `roles/run.invoker` (`403` público); se aplicó `gcloud run services add-iam-policy-binding ... --member="allUsers" --role="roles/run.invoker"` y los smoke HTTP pasaron al instante.
+
+### L76 - 2026-12-18 (Cierre documental v1.0.39, estado y TODOs para mañana)
+- Actualizada toda la documentación (`docs/CHANGELOG.md`, `PROJECT_INDEX.md`, `AGENTS.md`, `docs/arquitectura-y-defensa.md`, `docs/dossier-tecnico.md`, `odd/task/estado-actual-proyecto.md`, `plan.md` y `todo`) sin alterar código Go ni `go.mod` (`160` tests top-level en verde).
+- Planteado estado actual y TODOs para mañana: Opción 1: correlación `traceparent` W3C en `slog` (`1A`, cero deps) o OpenTelemetry SDK opt-in (`1B`, `OTEL_EXPORTER_OTLP_ENDPOINT`); Opción 2: índices compuestos Firestore (`firestore.indexes.json` ligados a query real) o cuotas distribuidas perimetrales (`Cloud Armor`/`Redis` si multi-réplica); Opción 3: segundo deploy sobre servicio Cloud Run existente (`cloudbuild.yaml`) o limpieza de servicio para exposición cero.
 
 
 

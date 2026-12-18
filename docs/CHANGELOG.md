@@ -1,5 +1,23 @@
 # CHANGELOG.md
 
+## Versión 1.0.39 - 2026-12-18
+
+### Agregado y verificado (`docs`, `ops/gcp`)
+- **Validación real de extremo a extremo en GCP a coste 0 € ([`cloudbuild.yaml`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/cloudbuild.yaml), proyecto `nutricontrol-api-dev`, región `us-central1`):**
+  - Confirmada la corrida CI `v1.0.38` (`8758b66`, run `50023698791`) en verde completo (`Go Vet, Test (race) & Build` `1m4s`, `Docker Build & Smoke Test` `51s`, `Firestore Emulator Integration & Smoke Test` `1m22s`).
+  - Aprovisionado proyecto dedicado `nutricontrol-api-dev` dentro de los límites Always Free en `us-central1`: APIs habilitadas (`cloudbuild`, `run`, `artifactregistry`, `secretmanager`, `firestore`, `iam`, `billingbudgets`), base Firestore Native `(default)` con `freeTier: true`, repositorio Docker `nutricontrol` en Artifact Registry con política de limpieza automática (`KEEP latest 2`, `DELETE > 86400s`), secretos `nutricontrol-api-key` y `nutricontrol-jwt-secret` en Secret Manager (`user_managed` en `us-central1`), `nutricontrol-runner` SA (`roles/datastore.user` + `roles/secretmanager.secretAccessor`), roles de Cloud Build SA (`run.admin`, `iam.serviceAccountUser`, `artifactregistry.writer`) y alerta de presupuesto de `1.00 EUR` (`50%`/`90%`/`100%`).
+  - Ejecutado `gcloud builds submit --config=cloudbuild.yaml --project=nutricontrol-api-dev --substitutions="_REGION=us-central1,_MAX_INSTANCES=2"`: build `ae217800-58b1-43f6-9617-9a62f0aa034c` **`SUCCESS`** en `5m01s` (`go-vet-test`, `docker-build`, `docker-push` y `cloud-run-deploy`).
+  - Smoke HTTP real contra Cloud Run (`https://nutricontrol-api-929951633566.us-central1.run.app`): `GET /health` `200 {"status":"ok","storage":"firestore"}`, `GET /ready` `200 {"status":"ready","storage":"firestore"}`, `GET /metrics` sin auth `401`, `GET /pacientes` con `X-API-Key` `200 []` y `GET /metrics` autenticado `200` con histograma `nutricontrol_http_request_duration_seconds_bucket`. Limpiados los tarballs temporales de `gs://nutricontrol-api-dev_cloudbuild/source/*` al finalizar.
+
+### Dificultades encontradas y por qué se construyó así
+- **Alineación regional `us-central1` frente a `europe-west1` para coste 0,00 €:** aunque Cloud Run y Firestore tienen Always Free en `europe-west1`, el egress de Cloud Run hacia Internet fuera de Norteamérica se factura desde el primer byte; ejecutar en `us-central1` (manteniendo Cloud Run, Firestore, Artifact Registry y secretos en la misma región) incluye `1 GB/mes` de egress Cloud Run gratis, mantiene gratuito el tráfico interno Cloud Run ↔ Firestore y evita costes residuales eliminando tarballs de staging en `gs://<PROJECT_ID>_cloudbuild`.
+- **Warning inicial de `--allow-unauthenticated` en el primer deploy de Cloud Run:** en el alta inicial del servicio, el paso `cloud-run-deploy` registró `Setting IAM policy failed` y dejó sin `allUsers` a Cloud Run (`403` público desde el frontend de Google). Se resolvió vinculando explícitamente `roles/run.invoker` a `allUsers` sobre `nutricontrol-api`, habilitando el acceso HTTP público hacia `/health`, `/ready` y la capa `API_KEY`/`JWT` de la API.
+- **Comillas de `--substitutions` y newlines en Secret Manager desde PowerShell 5.1:** pasar `--substitutions=_REGION=...,_MAX_INSTANCES=...` sin comillas en PowerShell divide en la coma y corrompe la referencia de imagen Docker (`--substitutions="_REGION=...,_MAX_INSTANCES=..."` corrige el parsing); además, canalizar secretos por pipe en PowerShell agrega `\r\n` al final, por lo que se escribieron en UTF-8 sin BOM ni salto de línea vía archivo temporal efímero borrado en `finally`.
+
+### Verificación
+- **CI v1.0.38 (`8758b66`, run `50023698791`):** **PASS** completo en `ubuntu-latest` (`Go Vet, Test (race) & Build` `1m4s`, `Docker Build & Smoke Test` `51s`, `Firestore Emulator Integration & Smoke Test` `1m22s`).
+- **Cloud Build & Cloud Run real (`ae217800-58b1-43f6-9617-9a62f0aa034c`):** **SUCCESS** (`5m01s`) + smoke HTTP real sobre `/health`, `/ready`, `/pacientes` y `/metrics` (con y sin `X-API-Key` desde Secret Manager) sin cambios en el código Go ni en `go.mod`.
+
 ## Versión 1.0.38 - 2026-12-17
 
 ### Agregado y modificado (`feat(obs)`)

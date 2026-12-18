@@ -2,7 +2,7 @@
 
 Backend REST stateless escrito en **Go 1.26.1** con **Echo v4.16.0** para la gestión clínica de pacientes, cálculo antropométrico (IMC OMS), historial de controles evolutivos y exportación tabular (CSV RFC 4180). Implementa una **Arquitectura Hexagonal (Puertos y Adaptadores) minimalista** con persistencia intercambiable entre **Google Cloud Firestore** y un **repositorio concurrente en memoria**, empaquetado en imagen **Docker multi-stage (`distroless:nonroot`)** listo para ejecutarse en **Google Cloud Run**.
 
-> **Alcance verificado del repositorio (estado v1.0.38, 160 tests top-level):** este repositorio contiene el servicio backend REST API, su suite de contratos/pruebas, el workflow CI (`.github/workflows/ci.yml`) y el pipeline de entrega Cloud Build → Artifact Registry / Cloud Run (`cloudbuild.yaml`). No incluye código frontend (`HTML5`/`CSS3`/`JavaScript`) ni módulos Terraform; la capa cliente desacoplada se documenta sobre los puntos de integración reales expuestos por el código (`CORS`, OpenAPI `3.0.3`, `PORT`, `TRUST_PROXY`, sondas HTTP, `Dockerfile` y `cloudbuild.yaml`).
+> **Alcance verificado del repositorio (estado v1.0.39, 160 tests top-level):** este repositorio contiene el servicio backend REST API, su suite de contratos/pruebas, el workflow CI (`.github/workflows/ci.yml`) y el pipeline de entrega Cloud Build → Artifact Registry / Cloud Run (`cloudbuild.yaml`, validado en GCP real `nutricontrol-api-dev` `us-central1`). No incluye código frontend (`HTML5`/`CSS3`/`JavaScript`) ni módulos Terraform; la capa cliente desacoplada se documenta sobre los puntos de integración reales expuestos por el código (`CORS`, OpenAPI `3.0.3`, `PORT`, `TRUST_PROXY`, sondas HTTP, `Dockerfile` y `cloudbuild.yaml`).
 
 ---
 
@@ -294,7 +294,7 @@ go run .
 
 ### Construcción Docker y despliegue estándar en GCP (Artifact Registry + Cloud Run)
 
-*(El repositorio provee el `Dockerfile` optimizado, la lectura de variables y el pipeline automatizado en [`cloudbuild.yaml`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/cloudbuild.yaml) —ejecutable vía `gcloud builds submit --config=cloudbuild.yaml --project=<GCP_PROJECT_ID>`—; los comandos `gcloud` siguientes muestran también el flujo manual equivalente.)*
+*(El repositorio provee el `Dockerfile` optimizado, la lectura de variables y el pipeline automatizado en [`cloudbuild.yaml`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/cloudbuild.yaml) —validado en GCP real `nutricontrol-api-dev` vía `gcloud builds submit --config=cloudbuild.yaml --project=<GCP_PROJECT_ID> --substitutions="_REGION=us-central1,_MAX_INSTANCES=2"`, usando `us-central1` si se busca cubrir también `1 GB/mes` de egress Cloud Run dentro del Always Free y recordando vincular `roles/run.invoker` a `allUsers` si la creación inicial del servicio emite warning IAM—; los comandos `gcloud` siguientes muestran también el flujo manual equivalente.)*
 
 ```bash
 # 1. Construir y probar imagen local igual que en CI (docker-smoke)

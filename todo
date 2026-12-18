@@ -96,12 +96,13 @@
 - [done] Documentar proceso, dificultades y decisiones de diseño v1.0.37 en CHANGELOG, PROJECT_INDEX, AGENTS.md, arquitectura-y-defensa.md, dossier-tecnico.md, plan.md, estado ODD y todo
 - [done] Verificar corrida CI de `v1.0.37` (`test`, `docker-smoke` y `firestore-emulator-smoke` en verde tras `be5fb71`) en GitHub Actions (run `49771609737`: PASS en `1m28s`)
 - [done] Opción 1A (`v1.0.38`): Histograma de latencia HTTP Prometheus lock-free en `/metrics` (`067cc50`: `12` buckets exclusivos + `durationSumNs` en `observability.go`, `main.go`, `observability_test.go` y `docs/openapi.yaml`)
-- [pending] Control rápido: confirmar corrida CI de `v1.0.38` (`go test -race -cover -count=1 ./...`, `docker-smoke` y `firestore-emulator-smoke`) en GitHub Actions (`gh run list --limit 3`)
-- [pending] Opción 1: Tracing distribuido OpenTelemetry (si evoluciona a múltiples servicios o gateways intermedios)
-- [pending] Opción 2: Cuotas distribuidas (Redis/Cloud Armor) o índices compuestos en Firestore (`firestore.indexes.json`) si escala el volumen multi-réplica o `SearchPacientes`
-- [pending] Opción 3: Ejecutar/validar `cloudbuild.yaml` en un proyecto GCP real con Artifact Registry, Secret Manager y Cloud Run
+- [done] Control rápido: confirmar corrida CI de `v1.0.38` (`go test -race -cover -count=1 ./...`, `docker-smoke` y `firestore-emulator-smoke`) en GitHub Actions (run `50023698791`: PASS en los 3 jobs)
+- [done] Opción 3 (`v1.0.39`): Ejecutar y validar `cloudbuild.yaml` en proyecto GCP real (`nutricontrol-api-dev`, `us-central1` Always Free 0 €: Firestore Native `freeTier: true`, AR cleanup `keepCount: 2`, secretos Secret Manager, presupuesto `1.00 EUR`, build `ae217800-58b1-43f6-9617-9a62f0aa034c` `SUCCESS`, binding `allUsers` y smoke HTTP `/health`, `/ready`, `/pacientes`, `/metrics`)
+- [pending] Opción 1A: Correlación `traceparent` W3C en logs JSON `log/slog` (cero deps nuevas) — o Opción 1B: OpenTelemetry SDK opt-in (`OTEL_EXPORTER_OTLP_ENDPOINT`)
+- [pending] Opción 2: Índices compuestos en Firestore (`firestore.indexes.json` acoplados a consulta real) o cuotas distribuidas perimetrales (`Cloud Armor`/`Redis` si multi-réplica, evaluando coste)
+- [pending] Opción 3 (mantenimiento GCP): Validar un segundo deploy de `cloudbuild.yaml` sobre `nutricontrol-api` existente o eliminar el servicio Cloud Run si se desea 0 exposición pública hasta producción
 
-=== Estado actual (2026-12-17) ===
+=== Estado actual (2026-12-18) ===
 
-Estado git: rama `main` actualizada (`v1.0.38`, commit `067cc50` + cierre documental, `160` tests top-level en verde: `nutricontrol` `87.5%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`; `go vet`, `go build`, `go mod verify` y auditoría read-only `PASS`; CI `v1.0.37` run `49771609737` PASS en los 3 jobs `test`, `firestore-emulator-smoke` y `docker-smoke`).
-Pendientes: confirmar corrida CI `v1.0.38` (`-race` en Linux + smokes) tras el push y elegir siguiente evolución según necesidad (Opción 1: tracing distribuido OpenTelemetry; Opción 2: cuotas distribuidas / índices compuestos Firestore; Opción 3: validación real de `cloudbuild.yaml` en GCP).
+Estado git: rama `main` actualizada (`v1.0.39` cierre documental, `160` tests top-level en verde: `nutricontrol` `87.5%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`; CI `v1.0.38` run `50023698791` PASS en los 3 jobs `test` `-race`, `docker-smoke` y `firestore-emulator-smoke`; pipeline `cloudbuild.yaml` validado en GCP real `nutricontrol-api-dev` `us-central1` con `https://nutricontrol-api-929951633566.us-central1.run.app` respondiendo `200` sobre Firestore Native).
+Pendientes: elegir siguiente evolución de producto/observabilidad (`Opción 1A`/`1B` correlación o OpenTelemetry, `Opción 2` índices compuestos/cuotas, u `Opción 3` higiene/redeploy GCP).
