@@ -15,8 +15,9 @@
 - **Comillas de `--substitutions` y newlines en Secret Manager desde PowerShell 5.1:** pasar `--substitutions=_REGION=...,_MAX_INSTANCES=...` sin comillas en PowerShell divide en la coma y corrompe la referencia de imagen Docker (`--substitutions="_REGION=...,_MAX_INSTANCES=..."` corrige el parsing); además, canalizar secretos por pipe en PowerShell agrega `\r\n` al final, por lo que se escribieron en UTF-8 sin BOM ni salto de línea vía archivo temporal efímero borrado en `finally`.
 
 ### Verificación
-- **CI v1.0.38 (`8758b66`, run `50023698791`):** **PASS** completo en `ubuntu-latest` (`Go Vet, Test (race) & Build` `1m4s`, `Docker Build & Smoke Test` `51s`, `Firestore Emulator Integration & Smoke Test` `1m22s`).
-- **Cloud Build & Cloud Run real (`ae217800-58b1-43f6-9617-9a62f0aa034c`):** **SUCCESS** (`5m01s`) + smoke HTTP real sobre `/health`, `/ready`, `/pacientes` y `/metrics` (con y sin `X-API-Key` desde Secret Manager) sin cambios en el código Go ni en `go.mod`.
+- **CI v1.0.38 (`8758b66`, run `50023698791`) y CI v1.0.39 (`74306ac`, run `50278642264`, `2m14s`):** **PASS** completos en `ubuntu-latest` (`Go Vet, Test (race) & Build` `44s`, `Firestore Emulator Integration & Smoke Test` `1m20s` y `Docker Build & Smoke Test` `46s` en `50278642264`).
+- **Cloud Build & Cloud Run real (`ae217800-58b1-43f6-9617-9a62f0aa034c`):** **SUCCESS** (`5m01s`) + smoke HTTP real sobre `/health`, `/ready`, `/pacientes` y `/metrics` (con y sin `X-API-Key` desde Secret Manager) sin cambios en el código Go ni en `go.mod`. Guía Always Free `0,00 €` ampliada en [`docs/dossier-tecnico.md`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/docs/dossier-tecnico.md).
+- **Aislamiento de proyecto frente a reutilizar proyectos previos y `ego-browser`:** al diagnosticar cuentas antes de aprovisionar, se detectaron sesiones distintas entre `ego-browser` y `gcloud` CLI; se optó por operar directamente vía `gcloud` sobre la cuenta ya vinculada a facturación y crear un proyecto dedicado (`nutricontrol-api-dev`, excluyendo Redis/Cloud Armor/VPC/PITR/`min-instances >= 1`) para respetar la regla de 1 única base Firestore `(default)` gratuita por proyecto y evitar colisiones IAM.
 
 ## Versión 1.0.38 - 2026-12-17
 

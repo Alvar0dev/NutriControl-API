@@ -296,6 +296,13 @@ go run .
 
 *(El repositorio provee el `Dockerfile` optimizado, la lectura de variables y el pipeline automatizado en [`cloudbuild.yaml`](file:///G:/Proyectos%20OpenCode/ExytControl/NutriControl-API/cloudbuild.yaml) —validado en GCP real `nutricontrol-api-dev` vía `gcloud builds submit --config=cloudbuild.yaml --project=<GCP_PROJECT_ID> --substitutions="_REGION=us-central1,_MAX_INSTANCES=2"`, usando `us-central1` si se busca cubrir también `1 GB/mes` de egress Cloud Run dentro del Always Free y recordando vincular `roles/run.invoker` a `allUsers` si la creación inicial del servicio emite warning IAM—; los comandos `gcloud` siguientes muestran también el flujo manual equivalente.)*
 
+#### Perfil GCP Always Free (`0,00 €`) aplicado en `nutricontrol-api-dev`
+
+1. **Proyecto aislado dedicado (`nutricontrol-api-dev`):** Firestore permite **una sola base `(default)` gratuita por proyecto** (`1 GiB`, `50k` lecturas/día, `20k` escrituras/día, `20k` borrados/día, `10 GiB/mes` egress); crear un proyecto nuevo evita colisionar con proyectos Firebase previos y aísla IAM y secretos.
+2. **Misma región `us-central1` para todo el stack:** Cloud Run (`2M` req/mes, `180k` vCPU-s, `360k` GiB-s, `_MIN_INSTANCES=0`), Firestore Native, Artifact Registry y Secret Manager comparten `us-central1`; así el tráfico interno Cloud Run ↔ Firestore es gratuito y se accede a `1 GB/mes` de egress Cloud Run gratis (en `europe-west1` el egress público de Cloud Run se cobra desde el primer byte).
+3. **Topes de almacenamiento, secretos y presupuesto:** Artifact Registry (`0,5 GiB/mes` gratis) con *cleanup policy* (`KEEP latest 2` y `DELETE > 86400s`), Secret Manager (`6` versiones activas gratis/mes; cargados en UTF-8 sin BOM ni `\r\n`), limpieza de tarballs temporales en `gs://<PROJECT_ID>_cloudbuild/source/*`, y presupuesto de alerta **`1.00 EUR`** (`50%`/`90%`/`100%`, teniendo en cuenta que las alertas notifican por email pero no cortan facturación automáticamente).
+4. **Exclusiones estrictas para mantener `0,00 €`:** no habilitar Memorystore (Redis), Serverless VPC Access Connector, Cloud Armor, Load Balancer con IP estática, Cloud NAT, PITR/backups de Firestore, TTL deletes ni `--min-instances >= 1`.
+
 ```bash
 # 1. Construir y probar imagen local igual que en CI (docker-smoke)
 docker build -t nutricontrol:local .

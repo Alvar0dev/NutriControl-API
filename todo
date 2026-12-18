@@ -104,5 +104,5 @@
 
 === Estado actual (2026-12-18) ===
 
-Estado git: rama `main` actualizada (`v1.0.39` cierre documental, `160` tests top-level en verde: `nutricontrol` `87.5%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`; CI `v1.0.38` run `50023698791` PASS en los 3 jobs `test` `-race`, `docker-smoke` y `firestore-emulator-smoke`; pipeline `cloudbuild.yaml` validado en GCP real `nutricontrol-api-dev` `us-central1` con `https://nutricontrol-api-929951633566.us-central1.run.app` respondiendo `200` sobre Firestore Native).
+Estado git: rama `main` actualizada (`v1.0.39` cierre documental, `160` tests top-level en verde: `nutricontrol` `87.5%`, `handlers` `88.7%`, `models` `[no statements]`, `pkg/firestore` `90.7%`; CI `v1.0.38` run `50023698791` y `v1.0.39` run `50278642264` PASS en los 3 jobs `test` `-race`, `docker-smoke` y `firestore-emulator-smoke`; pipeline `cloudbuild.yaml` validado en GCP real `nutricontrol-api-dev` `us-central1` con `https://nutricontrol-api-929951633566.us-central1.run.app` respondiendo `200` sobre Firestore Native).
 Pendientes: elegir siguiente evolución de producto/observabilidad (`Opción 1A`/`1B` correlación o OpenTelemetry, `Opción 2` índices compuestos/cuotas, u `Opción 3` higiene/redeploy GCP).
